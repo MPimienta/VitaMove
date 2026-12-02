@@ -124,7 +124,7 @@ void vm_rtc_clear_reminder(void)
     vm_state_clear_alarm();
 }
 
-esp_err_t rtc_init(void)
+esp_err_t pcf8563_init(void)
 {
     if (!i2c_bus_0_handle) return ESP_ERR_INVALID_STATE;
 
@@ -166,7 +166,7 @@ esp_err_t rtc_init(void)
 
 void task_rtc(void *pvParameters)
 {
-    if (rtc_init() != ESP_OK) {
+    if (pcf8563_init() != ESP_OK) {
         ESP_LOGE(TAG, "No se pudo inicializar el RTC PCF8563.");
         vTaskDelete(NULL);
     }

@@ -30,7 +30,7 @@ typedef struct {
     //Estado wifi
     bool wifi_connected;
     int8_t wifi_rssi;
-    char wifi_ssif[33];
+    char wifi_ssid[33];
 
     //Reloj RTC y recordatorios
     struct tm rtc_time;

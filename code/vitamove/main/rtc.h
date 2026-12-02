@@ -5,7 +5,7 @@
 #include <time.h>
 #include "esp_err.h"
 
-esp_err_t rtc_init(void);
+esp_err_t pcf8563_init(void);
 esp_err_t rtc_set_time(const struct tm *t);
 esp_err_t rtc_get_time(struct tm *out_tm);
 

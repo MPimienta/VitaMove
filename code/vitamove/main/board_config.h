@@ -42,7 +42,6 @@
 #define TFT_SCLK                    18
 #define TFT_CS                      5
 #define TFT_DC                      27
-#define TFT_MAX_TRANSFER_SZ         (240 * 240 * 2 + 8)
 
 // GPIOs (Motor and Interrupts)
 #define MOTOR_PIN                   4

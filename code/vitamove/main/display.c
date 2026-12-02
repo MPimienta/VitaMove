@@ -297,7 +297,7 @@ void task_display(void *pvParameters)
         .vres = LCD_V_RES,
         .monochrome = false,
         .rotation = { .swap_xy = false, .mirror_x = false, .mirror_y = false },
-        .flags = { .buff_dma = true, .swap_bytes = true },
+        .flags = { .buff_dma = true },
     };
     lv_disp_t *disp = lvgl_port_add_disp(&disp_cfg);
 
