@@ -4,6 +4,10 @@
 // PIN DEFINITION (LILYGO T-Watch 2020 V3)
 // ============================================================================
 
+//Backlight pin TFT_BL and SPI buffer
+#define TFT_BL              15
+#define TFT_MAX_TRANSFER_SZ (240 * 40 * sizeof(uint16_t))
+
 // I2C 0 (PMU AXP202, Acel. BMA423, RTC PCF8563)
 #define I2C_MASTER_SCL_IO           22
 #define I2C_MASTER_SDA_IO           21
