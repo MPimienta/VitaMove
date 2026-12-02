@@ -90,7 +90,7 @@ void init_gpios(void) {
     };
     gpio_config(&io_conf_irq);
 
-    uint64_t output_pin_sel = (1ULL<<MOTOR_PIN) | (1ULL<<TFT_DC);
+    uint64_t output_pin_sel = (1ULL<<MOTOR_PIN) | (1ULL<<TFT_DC) | (1ULL<<TFT_BL);
     gpio_config_t io_conf_out = {
         .intr_type = GPIO_INTR_DISABLE,
         .mode = GPIO_MODE_OUTPUT,
@@ -101,6 +101,7 @@ void init_gpios(void) {
     gpio_config(&io_conf_out);
 
     gpio_set_level(MOTOR_PIN, 0); // Turn off motor
+    gpio_set_level(TFT_BL,0);	
 }
 
 // Check what I2C devices answer (initial_diagnosis)
