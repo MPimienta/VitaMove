@@ -4,6 +4,13 @@
 // PROJECT CONFIG
 // ============================================================================
 
+
+//TIME 
+#define TZ_SPAIN            "CET-1CEST,M3.5.0,M10.5.0/3"
+#define LCD_H_RES           240
+#define LCD_V_RES           240
+#define DISPLAY_TIMEOUT_MS  10000
+
 // ThingsBoard (MQTT)
 #define THINGSBOARD_URI         "mqtt://eu.thingsboard.cloud"
 #define THINGSBOARD_PORT        1883
