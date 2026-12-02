@@ -14,12 +14,15 @@
 #include "nvs_flash.h"
 
 #include "app_config.h"
+#include "board_config.h"
 #include "app_state.h"
 #include "hw_init.h"
 #include "pmu.h"
 #include "wifi_manager.h"
 #include "ota_manager.h"
 #include "telemetry.h"
+#include "rtc.h"
+#include "display.h"
 
 static const char *TAG = "VitaMove_Main";
 
