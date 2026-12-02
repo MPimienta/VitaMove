@@ -6,6 +6,7 @@
 #include "driver/spi_master.h"
 #include "driver/i2s_pdm.h"
 
+#include "app_config.h"
 #include "board_config.h"
 
 static const char *TAG = "VitaMove_Main";
@@ -56,14 +57,13 @@ esp_err_t init_spi_bus(void) {
     };
     return spi_bus_initialize(TFT_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO);
 }
-
 esp_err_t init_i2s_mic(void) {
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_MIC_PORT, I2S_ROLE_MASTER);
     esp_err_t err = i2s_new_channel(&chan_cfg, NULL, &rx_chan);
     if (err != ESP_OK) return err;
 
     i2s_pdm_rx_config_t pdm_rx_cfg = {
-        .clk_cfg = I2S_PDM_RX_CLK_DEFAULT_CONFIG(16000),
+        .clk_cfg = I2S_PDM_RX_CLK_DEFAULT_CONFIG(MIC_SAMPLE_RATE_HZ),
         .slot_cfg = I2S_PDM_RX_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
         .gpio_cfg = {
             .clk = I2S_MIC_CLK,

@@ -15,6 +15,7 @@
 // Network event group
 #define WIFI_CONNECTED_BIT  BIT0
 #define MQTT_CONNECTED_BIT  BIT1
+#define MIC_RECORDING_BIT   BIT2
 extern EventGroupHandle_t g_events;
 
 // Shared state among tasks (protected by mutex)

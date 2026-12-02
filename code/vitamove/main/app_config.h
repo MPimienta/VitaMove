@@ -24,3 +24,12 @@
 #define FIRMWARE_URL            "https://raw.githubusercontent.com/MPimienta/VitaMove/master/firmware/firmware.bin"
 
 #define OTA_CHECK_PERIOD_MS     (6U * 60U * 60U * 1000U)   // every 6 horas
+                                                           
+// Microphone (Task 3)
+#define MIC_SAMPLE_RATE_HZ              16000
+#define MIC_MAX_RECORD_MS               3000    // max duration of a recording
+#define MIC_SETTLE_MS                   50      // discarded audio of recording start
+#define MIC_DEBUG_AUTORECORD_PERIOD_MS  0       // >0: records only every N ms (to test without display)
+                                                
+                                                
+                                                

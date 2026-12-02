@@ -20,6 +20,7 @@
 #include "wifi_manager.h"
 #include "ota_manager.h"
 #include "telemetry.h"
+#include "microphone.h"
 
 static const char *TAG = "VitaMove_Main";
 
@@ -27,7 +28,6 @@ static const char *TAG = "VitaMove_Main";
 // TODO: TAREAS PENDIENTES (esqueletos)
 // ============================================================================
 void task_accelerometer(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(1000)); } }
-void task_microphone(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(100)); } }
 void task_display(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(500)); } }
 void task_rtc(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(1000)); } }
 void task_ble(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(1000)); } }
