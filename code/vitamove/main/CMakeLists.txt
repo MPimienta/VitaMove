@@ -1,4 +1,4 @@
-idf_component_register(SRCS "vitamove.c" "app_state.c" "hw_init.c" "pmu.c" "wifi_manager.c" "ota_manager.c" "telemetry.c"
+idf_component_register(SRCS "vitamove.c" "app_state.c" "hw_init.c" "pmu.c" "wifi_manager.c" "ota_manager.c" "telemetry.c" "rtc.c" "display.c"
                     INCLUDE_DIRS "."
                     REQUIRES freertos esp_timer esp_event esp_netif esp_wifi nvs_flash
                              esp_driver_gpio esp_driver_i2c esp_driver_i2s esp_driver_spi
