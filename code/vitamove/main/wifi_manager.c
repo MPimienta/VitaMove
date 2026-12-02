@@ -34,10 +34,10 @@ static const char *TAG = "VitaMove_WiFi";
 #endif
 
 #ifndef WIFI_SSID_1
-  #define WIFI_SSID_1 "TU_WIFI_CASA"
+  #define WIFI_SSID_1 "SBC"
 #endif
 #ifndef WIFI_PASS_1
-  #define WIFI_PASS_1 "TU_PASSWORD_1"
+  #define WIFI_PASS_1 "SBCwifi$"
 #endif
 
 #ifndef WIFI_SSID_2
