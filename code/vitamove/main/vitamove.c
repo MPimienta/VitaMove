@@ -14,6 +14,7 @@
 #include "nvs_flash.h"
 
 #include "app_config.h"
+#include "board_config.h"
 #include "app_state.h"
 #include "hw_init.h"
 #include "pmu.h"
@@ -21,6 +22,8 @@
 #include "ota_manager.h"
 #include "telemetry.h"
 #include "accelerometer.h"
+#include "rtc.h"
+#include "display.h"
 
 static const char *TAG = "VitaMove_Main";
 
@@ -28,8 +31,6 @@ static const char *TAG = "VitaMove_Main";
 // TODO: TAREAS PENDIENTES (esqueletos)
 // ============================================================================
 void task_microphone(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(100)); } }
-void task_display(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(500)); } }
-void task_rtc(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(1000)); } }
 void task_ble(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(1000)); } }
 void task_power_management(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(5000)); } }
 

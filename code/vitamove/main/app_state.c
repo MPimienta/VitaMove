@@ -1,4 +1,5 @@
 #include "app_state.h"
+#include <string.h>
 
 EventGroupHandle_t g_events;
 
@@ -35,4 +36,69 @@ void vm_state_set_location(double lat, double lon)
     xSemaphoreTake(g_state_mutex, portMAX_DELAY);
     g_state.lat = lat; g_state.lon = lon; g_state.gps_valid = true;
     xSemaphoreGive(g_state_mutex);
+}
+
+void vm_state_set_wifi(bool connected, const char *ssid, int8_t rssi)
+{
+    xSemaphoreTake(g_state_mutex, portMAX_DELAY);
+    g_state.wifi_connected = connected;
+    g_state.wifi_rssi = rssi;
+    if (connected && ssid) {
+        strlcpy(g_state.wifi_ssid, ssid, sizeof(g_state.wifi_ssid));
+    } else {
+        g_state.wifi_ssid[0] = '\0';
+    }
+    xSemaphoreGive(g_state_mutex);
+}
+
+void vm_state_set_time(const struct tm *t)
+{
+    xSemaphoreTake(g_state_mutex, portMAX_DELAY);
+    g_state.rtc_time = *t;
+    g_state.time_valid = true;
+    xSemaphoreGive(g_state_mutex);
+}
+
+void vm_state_set_alarm(uint8_t hour, uint8_t min, const char *label)
+{
+    xSemaphoreTake(g_state_mutex, portMAX_DELAY);
+    g_state.alarm_enabled = true;
+    g_state.alarm_triggered = false;
+    g_state.alarm_hour = hour;
+    g_state.alarm_min = min;
+    strlcpy(g_state.alarm_label, (label && label[0]) ? label : "Ejercicio / Medicacion",
+            sizeof(g_state.alarm_label));
+    xSemaphoreGive(g_state_mutex);
+}
+
+void vm_state_clear_alarm(void)
+{
+    xSemaphoreTake(g_state_mutex, portMAX_DELAY);
+    g_state.alarm_triggered = false;
+    xSemaphoreGive(g_state_mutex);
+}
+
+bool vm_state_evaluate_alarm(const struct tm *now, bool hw_af, int *last_triggered_min)
+{
+    bool fire_now = false;
+    xSemaphoreTake(g_state_mutex, portMAX_DELAY);
+    if (g_state.alarm_enabled &&
+        (hw_af || (now->tm_hour == g_state.alarm_hour && now->tm_min == g_state.alarm_min))) {
+        if (*last_triggered_min != now->tm_min) {
+            *last_triggered_min = now->tm_min;
+            g_state.alarm_triggered = true;
+            fire_now = true;
+        }
+    } else if (now->tm_min != g_state.alarm_min) {
+        *last_triggered_min = -1;
+    }
+    xSemaphoreGive(g_state_mutex);
+    return fire_now;
+}
+
+void vm_display_wake(void)
+{
+    if (g_events) {
+        xEventGroupSetBits(g_events, DISPLAY_WAKE_BIT);
+    }
 }
