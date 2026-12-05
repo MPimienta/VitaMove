@@ -1,0 +1,239 @@
+--- a/code/vitamove/main/app_state.h
++++ b/code/vitamove/main/app_state.h
+@@ -24,6 +24,10 @@
+     int16_t accel_x, accel_y, accel_z;  // Task 2
+     uint8_t battery_pct;                // Task 8
+     bool    charging;                   // Task 8
++    bool battery_valid, usb_connected;
++    int battery_remaining_min;
++    int64_t battery_sample_ms;
++    char battery_state[20];
+     double  lat, lon;                   // Task 7
+     bool    gps_valid;
+ 
+@@ -61,3 +65,6 @@
+ void vm_state_clear_alarm(void);
+ bool vm_state_evaluate_alarm(const struct tm *now, bool hw_af, int *last_triggered_min);
+ void vm_display_wake(void);
++
++void vm_state_set_energy(bool valid, uint8_t pct, bool charging, bool usb,
++                         const char *state, int remaining_min, int64_t sample_ms);
+--- a/code/vitamove/main/app_state.c
++++ b/code/vitamove/main/app_state.c
+@@ -1,5 +1,6 @@
+ #include "app_state.h"
+ #include <string.h>
++#include "esp_timer.h"
+ 
+ EventGroupHandle_t g_events;
+ 
+@@ -14,6 +15,11 @@
+     xSemaphoreTake(g_state_mutex, portMAX_DELAY);
+     copy = g_state;
+     xSemaphoreGive(g_state_mutex);
++    if (!copy.battery_valid || esp_timer_get_time() / 1000 - copy.battery_sample_ms > 15000) {
++        copy.battery_valid = false;
++        copy.battery_remaining_min = -1;
++        strlcpy(copy.battery_state, "unknown", sizeof(copy.battery_state));
++    }
+     return copy;
+ }
+ 
+@@ -102,3 +108,17 @@
+         xEventGroupSetBits(g_events, DISPLAY_WAKE_BIT);
+     }
+ }
++
++void vm_state_set_energy(bool valid, uint8_t pct, bool charging, bool usb,
++                         const char *state, int remaining_min, int64_t sample_ms)
++{
++    xSemaphoreTake(g_state_mutex, portMAX_DELAY);
++    g_state.battery_valid = valid;
++    g_state.battery_pct = valid ? pct : 0;
++    g_state.charging = valid && charging;
++    g_state.usb_connected = usb;
++    g_state.battery_remaining_min = valid ? remaining_min : -1;
++    g_state.battery_sample_ms = sample_ms;
++    strlcpy(g_state.battery_state, state, sizeof(g_state.battery_state));
++    xSemaphoreGive(g_state_mutex);
++}
+--- a/code/vitamove/main/telemetry.c
++++ b/code/vitamove/main/telemetry.c
+@@ -64,8 +64,15 @@
+     cJSON_AddNumberToObject(root, "accel_x", s.accel_x);
+     cJSON_AddNumberToObject(root, "accel_y", s.accel_y);
+     cJSON_AddNumberToObject(root, "accel_z", s.accel_z);
+-    cJSON_AddNumberToObject(root, "battery", s.battery_pct);
+-    cJSON_AddBoolToObject(root, "charging", s.charging);
++    cJSON_AddBoolToObject(root, "battery_valid", s.battery_valid);
++    cJSON_AddStringToObject(root, "battery_state", s.battery_state);
++    cJSON_AddNumberToObject(root, "battery_remaining_min", s.battery_remaining_min);
++    cJSON_AddNumberToObject(root, "battery_pct", s.battery_valid ? s.battery_pct : -1);
++    if (s.battery_valid) {
++        cJSON_AddNumberToObject(root, "battery", s.battery_pct);
++        cJSON_AddBoolToObject(root, "charging", s.charging);
++        cJSON_AddBoolToObject(root, "usb_connected", s.usb_connected);
++    }
+     if (s.gps_valid) {
+         cJSON_AddNumberToObject(root, "latitude", s.lat);
+         cJSON_AddNumberToObject(root, "longitude", s.lon);
+--- a/code/vitamove/main/display.c
++++ b/code/vitamove/main/display.c
+@@ -27,6 +27,7 @@
+     lv_obj_t *lbl_wifi;
+     lv_obj_t *lbl_gps;
+     lv_obj_t *lbl_bat;
++    lv_obj_t *lbl_energy;
+     lv_obj_t *lbl_time;
+     lv_obj_t *lbl_sec;
+     lv_obj_t *lbl_date;
+@@ -86,6 +87,11 @@
+     lv_label_set_text(s_ui.lbl_bat, "--%");
+     lv_obj_set_style_text_color(s_ui.lbl_bat, lv_color_hex(0x58A6FF), 0);
+     lv_obj_align(s_ui.lbl_bat, LV_ALIGN_TOP_RIGHT, -10, 8);
++
++    s_ui.lbl_energy = lv_label_create(scr);
++    lv_label_set_text(s_ui.lbl_energy, "Bateria: sin lectura");
++    lv_obj_set_style_text_color(s_ui.lbl_energy, lv_color_hex(0x8B949E), 0);
++    lv_obj_align(s_ui.lbl_energy, LV_ALIGN_TOP_MID, 0, 30);
+ 
+     // Bloque central: Hora grande + Segundos + Fecha
+     s_ui.lbl_time = lv_label_create(scr);
+@@ -175,10 +181,19 @@
+     }
+ 
+     // Batería
+-    snprintf(buf, sizeof(buf), "%u%%%s", s.battery_pct, s.charging ? "+" : "");
++    if (s.battery_valid)
++        snprintf(buf, sizeof(buf), "%u%%%s", s.battery_pct, s.charging ? "+" : "");
++    else snprintf(buf, sizeof(buf), "--%%");
+     lv_label_set_text(s_ui.lbl_bat, buf);
+     lv_obj_set_style_text_color(s_ui.lbl_bat,
+-        (s.battery_pct <= 20 && !s.charging) ? lv_color_hex(0xF85149) : lv_color_hex(0x58A6FF), 0);
++        (s.battery_valid && s.battery_pct <= 20 && !s.charging) ? lv_color_hex(0xF85149) : lv_color_hex(0x58A6FF), 0);
++
++    if (!s.battery_valid) snprintf(buf, sizeof(buf), "Bateria: sin lectura");
++    else if (s.charging) snprintf(buf, sizeof(buf), "Cargando");
++    else if (s.usb_connected) snprintf(buf, sizeof(buf), s.battery_pct == 100 ? "Completa - USB" : "Alimentacion USB");
++    else if (s.battery_remaining_min < 0) snprintf(buf, sizeof(buf), "Autonomia: calculando...");
++    else snprintf(buf, sizeof(buf), "Aprox. %dh %02dmin", s.battery_remaining_min / 60, s.battery_remaining_min % 60);
++    lv_label_set_text(s_ui.lbl_energy, buf);
+ 
+     // Reloj RTC
+     if (s.time_valid) {
+--- a/code/vitamove/main/vitamove.c
++++ b/code/vitamove/main/vitamove.c
+@@ -18,6 +18,7 @@
+ #include "app_state.h"
+ #include "hw_init.h"
+ #include "pmu.h"
++#include "power_management.h"
+ #include "wifi_manager.h"
+ #include "ota_manager.h"
+ #include "telemetry.h"
+@@ -32,7 +33,7 @@
+ // ============================================================================
+ void task_microphone(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(100)); } }
+ void task_ble(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(1000)); } }
+-void task_power_management(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(5000)); } }
++
+ 
+ void app_main(void)
+ {
+--- a/code/vitamove/main/CMakeLists.txt
++++ b/code/vitamove/main/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-idf_component_register(SRCS "vitamove.c" "app_state.c" "hw_init.c" "pmu.c" "wifi_manager.c" "ota_manager.c" "telemetry.c" "accelerometer.c" "bma423.c" "rtc.c" "display.c"
++idf_component_register(SRCS "vitamove.c" "app_state.c" "hw_init.c" "pmu.c" "power_management.c" "battery_model.c" "wifi_manager.c" "ota_manager.c" "telemetry.c" "accelerometer.c" "bma423.c" "rtc.c" "display.c"
+                     INCLUDE_DIRS "."
+                     REQUIRES freertos esp_timer esp_event esp_netif esp_wifi nvs_flash
+                              esp_driver_gpio esp_driver_i2c esp_driver_i2s esp_driver_spi
+--- /dev/null
++++ b/code/vitamove/main/battery_model.h
+@@ -0,0 +1,11 @@
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++typedef struct {
++    bool started;
++    uint8_t first_pct, last_pct;
++    int64_t first_ms, last_ms;
++} vm_battery_model_t;
++/* Returns estimated minutes, or -1 while unavailable. Monotonic time. */
++int vm_battery_estimate(vm_battery_model_t *m, int pct, bool discharging,
++                        int64_t now_ms);
+--- /dev/null
++++ b/code/vitamove/main/battery_model.c
+@@ -0,0 +1,25 @@
++#include "battery_model.h"
++#include <string.h>
++
++int vm_battery_estimate(vm_battery_model_t *m, int pct, bool discharging,
++                        int64_t now_ms)
++{
++    if (!discharging || pct < 0 || pct > 100 || now_ms < 0) {
++        memset(m, 0, sizeof(*m));
++        return -1;
++    }
++    if (!m->started || now_ms < m->last_ms ||
++        now_ms - m->last_ms > 120000 || pct > m->last_pct ||
++        now_ms - m->first_ms > 3600000) {
++        *m = (vm_battery_model_t){true, pct, pct, now_ms, now_ms};
++        return -1;
++    }
++    m->last_ms = now_ms;
++    m->last_pct = pct;
++    int drop = m->first_pct - pct;
++    int64_t elapsed = now_ms - m->first_ms;
++    if (elapsed < 900000 || drop < 2) return -1;
++    int64_t minutes = (int64_t)pct * elapsed / (60000LL * drop);
++    /* Reject implausibly long estimates instead of inventing a cap. */
++    return minutes <= 10080 ? (int)minutes : -1;
++}
+--- /dev/null
++++ b/code/vitamove/main/power_management.h
+@@ -0,0 +1,2 @@
++#pragma once
++void task_power_management(void *pvParameters);
+--- /dev/null
++++ b/code/vitamove/main/power_management.c
+@@ -0,0 +1,39 @@
++#include "power_management.h"
++#include "battery_model.h"
++#include "app_state.h"
++#include "pmu.h"
++#include "esp_timer.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
++
++/* AXP202 register layout checked against lewisxhe/AXP202X_Library.
++   Read-only: no charger voltage/current, rails or IRQ changes. */
++static esp_err_t read_reg(uint8_t reg, uint8_t *value)
++{
++    if (!pmu_dev_handle) return ESP_ERR_INVALID_STATE;
++    return i2c_master_transmit_receive(pmu_dev_handle, &reg, 1, value, 1, 100);
++}
++
++void task_power_management(void *pvParameters)
++{
++    (void)pvParameters;
++    vm_battery_model_t model = {0};
++    while (1) {
++        uint8_t status = 0, charge = 0, pct = 0;
++        bool ok = read_reg(0x00, &status) == ESP_OK &&
++                  read_reg(0x01, &charge) == ESP_OK &&
++                  read_reg(0xB9, &pct) == ESP_OK;
++        /* bit7 in percentage register means gauge disabled, not valid data. */
++        bool valid = ok && (charge & (1u << 5)) && !(pct & 0x80) && pct <= 100;
++        bool usb = ok && (status & (1u << 5));
++        bool charging = valid && (charge & (1u << 6));
++        const char *state = !valid ? "unknown" : charging ? "charging" :
++                            usb ? (pct == 100 ? "full" : "external_power") :
++                            "discharging";
++        int64_t now = esp_timer_get_time() / 1000;
++        int remaining = vm_battery_estimate(&model, valid ? pct : -1,
++                                            valid && !usb && !charging, now);
++        vm_state_set_energy(valid, pct, charging, usb, state, remaining, now);
++        vTaskDelay(pdMS_TO_TICKS(5000));
++    }
++}

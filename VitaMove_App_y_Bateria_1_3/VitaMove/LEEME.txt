@@ -1,0 +1,29 @@
+VitaMove — App móvil 1.3 y batería del reloj
+
+app/: versión publicada de la aplicación web instalable.
+reloj_bateria/: módulo AXP202, parche para MPimienta/VitaMove e instrucciones.
+pruebas_app/: pruebas de batería y ubicación de la app.
+
+App publicada: https://vitamove-rayan-movil.glossyoasis11.chatgpt.site/
+Para probar sin reloj: Mi reloj > Probar sin el reloj. Los ejemplos son ficticios.
+Para datos reales: configurar autorización de lectura en Ajustes y consultar batería.
+Servidor e ID están preconfigurados; no se incluyen contraseñas ni tokens.
+
+Para el compañero con el reloj: leer reloj_bateria/LEEME.md y aplicar bateria.patch
+sobre vuestro repositorio. No sustituir todo el proyecto con esta carpeta.
+Compilar con ESP-IDF y comprobar pantalla, carga/descarga y telemetría real.
+
+Se conserva el código de ubicación de la app. Han pasado pruebas de lógica,
+peticiones simuladas y comprobaciones de interfaz. No se ha compilado el firmware
+completo con ESP-IDF ni probado en el reloj físico. La conexión real de extremo a
+extremo sigue pendiente. Actividad e histórico general siguen en demostración.
+
+Para servir la app localmente, abrir una terminal dentro de app y ejecutar:
+python -m http.server 8000
+Abrir http://localhost:8000 en el mismo ordenador.
+Para ubicación desde un móvil, usar el enlace HTTPS publicado: una dirección HTTP
+local de otro ordenador no ofrece el mismo contexto seguro.
+
+Para ejecutar las pruebas de la app con Node.js, colocar app/ como dist/ y
+pruebas_app/ como tests/ en un checkout de la app. Las pruebas comparan también
+con Git para comprobar que la ubicación no cambia.
