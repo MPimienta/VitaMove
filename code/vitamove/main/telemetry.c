@@ -2,6 +2,7 @@
 
 #include <stdlib.h>
 #include <stdbool.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -64,8 +65,25 @@ static char *build_telemetry_json(void)
     cJSON_AddNumberToObject(root, "accel_x", s.accel_x);
     cJSON_AddNumberToObject(root, "accel_y", s.accel_y);
     cJSON_AddNumberToObject(root, "accel_z", s.accel_z);
-    cJSON_AddNumberToObject(root, "battery", s.battery_pct);
-    cJSON_AddBoolToObject(root, "charging", s.charging);
+    // Energy keys:
+    //  - battery_valid / battery_state: always sent.
+    //  - battery_pct / battery_remaining_min: app aliases, always sent, -1 = unknown.
+    //    ThingsBoard keeps the latest value per key, so the sentinel prevents the
+    //    app from showing an old value as current. Do NOT chart these keys.
+    //  - battery: only valid readings -> use this key for history charts.
+    //  - charging / usb_connected: whenever the PMU was read (state != unknown),
+    //    even if the fuel gauge itself has no valid percentage.
+    cJSON_AddBoolToObject(root, "battery_valid", s.battery_valid);
+    cJSON_AddStringToObject(root, "battery_state", s.battery_state);
+    cJSON_AddNumberToObject(root, "battery_remaining_min", s.battery_remaining_min);
+    cJSON_AddNumberToObject(root, "battery_pct", s.battery_valid ? s.battery_pct : -1);
+    if (s.battery_valid) {
+        cJSON_AddNumberToObject(root, "battery", s.battery_pct);
+    }
+    if (strcmp(s.battery_state, "unknown") != 0) {
+        cJSON_AddBoolToObject(root, "charging", s.charging);
+        cJSON_AddBoolToObject(root, "usb_connected", s.usb_connected);
+    }
     if (s.gps_valid) {
         cJSON_AddNumberToObject(root, "latitude", s.lat);
         cJSON_AddNumberToObject(root, "longitude", s.lon);

@@ -18,6 +18,7 @@
 #include "app_state.h"
 #include "hw_init.h"
 #include "pmu.h"
+#include "power_management.h"
 #include "wifi_manager.h"
 #include "ota_manager.h"
 #include "telemetry.h"
@@ -32,7 +33,7 @@ static const char *TAG = "VitaMove_Main";
 // ============================================================================
 void task_microphone(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(100)); } }
 void task_ble(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(1000)); } }
-void task_power_management(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(5000)); } }
+
 
 void app_main(void)
 {

@@ -22,8 +22,13 @@ extern EventGroupHandle_t g_events;
 // Shared state among tasks (protected by mutex)
 typedef struct {
     int16_t accel_x, accel_y, accel_z;  // Task 2
-    uint8_t battery_pct;                // Task 8
-    bool    charging;                   // Task 8
+    uint8_t battery_pct;                // Task 8: 0..100, only meaningful if battery_valid
+    bool    charging;                   // Task 8: charger active (independent of gauge)
+    bool    battery_valid;              // Task 8: fuel gauge reading valid and fresh
+    bool    usb_connected;              // Task 8: VBUS present (not the same as charging)
+    int     battery_remaining_min;      // Task 8: estimate, -1 = not available
+    int64_t battery_sample_ms;          // Task 8: esp_timer ms of last PMU read
+    char    battery_state[20];          // unknown/charging/discharging/external_power/full
     double  lat, lon;                   // Task 7
     bool    gps_valid;
 
@@ -50,9 +55,11 @@ typedef struct {
 } vm_command_t;
 extern QueueHandle_t g_cmd_queue;
 
+// Energy readings older than this are reported as unknown by vm_state_get()
+#define VM_BATTERY_STALE_MS 15000
+
 vm_state_t vm_state_get(void);
 void vm_state_set_accel(int16_t x, int16_t y, int16_t z);
-void vm_state_set_battery(uint8_t pct, bool charging);
 void vm_state_set_location(double lat, double lon);
 
 void vm_state_set_wifi(bool connected, const char *ssid, int8_t rssi);
@@ -61,3 +68,6 @@ void vm_state_set_alarm(uint8_t hour, uint8_t min, const char *label);
 void vm_state_clear_alarm(void);
 bool vm_state_evaluate_alarm(const struct tm *now, bool hw_af, int *last_triggered_min);
 void vm_display_wake(void);
+
+void vm_state_set_energy(bool valid, uint8_t pct, bool charging, bool usb,
+                         const char *state, int remaining_min, int64_t sample_ms);
