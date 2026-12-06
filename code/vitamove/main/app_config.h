@@ -33,5 +33,5 @@
 #define OTA_CHECK_PERIOD_MS     (6U * 60U * 60U * 1000U)   // every 6 horas
 
 #define ACCEL_READ_PERIOD_MS        100     // BMA423 period
-#define ACCEL_LOG_EVERY_N_SAMPLES   10
+#define ACCEL_LOG_EVERY_N_SAMPLES   0
 

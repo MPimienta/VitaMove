@@ -7,6 +7,7 @@
 
 #include <stdio.h>
 #include <stdbool.h>
+#include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -27,6 +28,7 @@ typedef struct {
     lv_obj_t *lbl_wifi;
     lv_obj_t *lbl_gps;
     lv_obj_t *lbl_bat;
+    lv_obj_t *lbl_energy;
     lv_obj_t *lbl_time;
     lv_obj_t *lbl_sec;
     lv_obj_t *lbl_date;
@@ -86,6 +88,11 @@ static void ui_create(lv_disp_t *disp)
     lv_label_set_text(s_ui.lbl_bat, "--%");
     lv_obj_set_style_text_color(s_ui.lbl_bat, lv_color_hex(0x58A6FF), 0);
     lv_obj_align(s_ui.lbl_bat, LV_ALIGN_TOP_RIGHT, -10, 8);
+
+    s_ui.lbl_energy = lv_label_create(scr);
+    lv_label_set_text(s_ui.lbl_energy, "Bateria: sin lectura");
+    lv_obj_set_style_text_color(s_ui.lbl_energy, lv_color_hex(0x8B949E), 0);
+    lv_obj_align(s_ui.lbl_energy, LV_ALIGN_TOP_MID, 0, 30);
 
     // Bloque central: Hora grande + Segundos + Fecha
     s_ui.lbl_time = lv_label_create(scr);
@@ -175,10 +182,21 @@ static void ui_refresh(void)
     }
 
     // Batería
-    snprintf(buf, sizeof(buf), "%u%%%s", s.battery_pct, s.charging ? "+" : "");
+    if (s.battery_valid)
+        snprintf(buf, sizeof(buf), "%u%%%s", s.battery_pct, s.charging ? "+" : "");
+    else snprintf(buf, sizeof(buf), "--%%");
     lv_label_set_text(s_ui.lbl_bat, buf);
     lv_obj_set_style_text_color(s_ui.lbl_bat,
-        (s.battery_pct <= 20 && !s.charging) ? lv_color_hex(0xF85149) : lv_color_hex(0x58A6FF), 0);
+        (s.battery_valid && s.battery_pct <= 20 && !s.charging) ? lv_color_hex(0xF85149) : lv_color_hex(0x58A6FF), 0);
+
+    // Power source first: USB/charging are known even without a valid gauge reading
+    if (s.charging) snprintf(buf, sizeof(buf), "Cargando");
+    else if (s.usb_connected) snprintf(buf, sizeof(buf), "%s",
+        strcmp(s.battery_state, "full") == 0 ? "Completa - USB" : "Alimentacion USB");
+    else if (!s.battery_valid) snprintf(buf, sizeof(buf), "Bateria: sin lectura");
+    else if (s.battery_remaining_min < 0) snprintf(buf, sizeof(buf), "Autonomia: calculando...");
+    else snprintf(buf, sizeof(buf), "Aprox. %dh %02dmin", s.battery_remaining_min / 60, s.battery_remaining_min % 60);
+    lv_label_set_text(s_ui.lbl_energy, buf);
 
     // Reloj RTC
     if (s.time_valid) {

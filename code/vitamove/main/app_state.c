@@ -1,5 +1,6 @@
 #include "app_state.h"
 #include <string.h>
+#include "esp_timer.h"
 
 EventGroupHandle_t g_events;
 
@@ -8,12 +9,30 @@ SemaphoreHandle_t g_state_mutex;
 
 QueueHandle_t g_cmd_queue;
 
+// Returns a consistent snapshot of the shared state.
+// Energy fields are sanitised here so every reader (display, telemetry, ...)
+// gets the same view: a reading older than VM_BATTERY_STALE_MS (or none yet)
+// is reported as unknown, and battery_pct is 0 whenever battery_valid is false.
 vm_state_t vm_state_get(void)
 {
     vm_state_t copy;
     xSemaphoreTake(g_state_mutex, portMAX_DELAY);
     copy = g_state;
     xSemaphoreGive(g_state_mutex);
+
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    bool stale = copy.battery_sample_ms == 0 ||
+                 now_ms - copy.battery_sample_ms > VM_BATTERY_STALE_MS;
+    if (stale) {
+        copy.battery_valid = false;
+        copy.charging = false;
+        copy.usb_connected = false;
+        strlcpy(copy.battery_state, "unknown", sizeof(copy.battery_state));
+    }
+    if (!copy.battery_valid) {
+        copy.battery_pct = 0;
+        copy.battery_remaining_min = -1;
+    }
     return copy;
 }
 
@@ -21,13 +40,6 @@ void vm_state_set_accel(int16_t x, int16_t y, int16_t z)
 {
     xSemaphoreTake(g_state_mutex, portMAX_DELAY);
     g_state.accel_x = x; g_state.accel_y = y; g_state.accel_z = z;
-    xSemaphoreGive(g_state_mutex);
-}
-
-void vm_state_set_battery(uint8_t pct, bool charging)
-{
-    xSemaphoreTake(g_state_mutex, portMAX_DELAY);
-    g_state.battery_pct = pct; g_state.charging = charging;
     xSemaphoreGive(g_state_mutex);
 }
 
@@ -101,4 +113,18 @@ void vm_display_wake(void)
     if (g_events) {
         xEventGroupSetBits(g_events, DISPLAY_WAKE_BIT);
     }
+}
+
+void vm_state_set_energy(bool valid, uint8_t pct, bool charging, bool usb,
+                         const char *state, int remaining_min, int64_t sample_ms)
+{
+    xSemaphoreTake(g_state_mutex, portMAX_DELAY);
+    g_state.battery_valid = valid;
+    g_state.battery_pct = valid ? pct : 0;
+    g_state.charging = charging;          // valid even if the gauge is not
+    g_state.usb_connected = usb;
+    g_state.battery_remaining_min = valid ? remaining_min : -1;
+    g_state.battery_sample_ms = sample_ms;
+    strlcpy(g_state.battery_state, state ? state : "unknown", sizeof(g_state.battery_state));
+    xSemaphoreGive(g_state_mutex);
 }
