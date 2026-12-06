@@ -15,7 +15,9 @@
 #include "app_config.h"
 #include "app_state.h"
 
-static const char *TAG = "VitaMove_Main";
+static const char *TAG = "VitaMove_Telemetry";
+
+#define MQTT_START_RETRY_MS     30000
 
 // ============================================================================
 // TELEMETRY (Task 4): MQTT to ThingsBoard
@@ -52,7 +54,12 @@ static esp_err_t mqtt_start(void)
     if (!s_mqtt) return ESP_FAIL;
 
     esp_mqtt_client_register_event(s_mqtt, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
-    return esp_mqtt_client_start(s_mqtt);
+    esp_err_t err = esp_mqtt_client_start(s_mqtt);
+    if (err != ESP_OK) {
+        esp_mqtt_client_destroy(s_mqtt);   // clean up so the next attempt starts fresh
+        s_mqtt = NULL;
+    }
+    return err;
 }
 
 // Caller must release result with free()
@@ -79,6 +86,8 @@ static char *build_telemetry_json(void)
     cJSON_AddNumberToObject(root, "battery_pct", s.battery_valid ? s.battery_pct : -1);
     if (s.battery_valid) {
         cJSON_AddNumberToObject(root, "battery", s.battery_pct);
+        // "gauge" = AXP202 fuel gauge, "voltage" = approximate, from battery voltage
+        cJSON_AddStringToObject(root, "battery_source", s.battery_from_voltage ? "voltage" : "gauge");
     }
     if (strcmp(s.battery_state, "unknown") != 0) {
         cJSON_AddBoolToObject(root, "charging", s.charging);
@@ -102,11 +111,14 @@ static void publish_json(const char *json)
 
 void task_telemetry(void *pvParameters)
 {
-    // Wait for first WiFi connection and start MQTT (reconnects on its own)
-    xEventGroupWaitBits(g_events, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
-    if (mqtt_start() != ESP_OK) {
-        ESP_LOGE(TAG, "No se pudo arrancar el cliente MQTT.");
-        vTaskDelete(NULL);
+    // Wait for WiFi and start MQTT (once started, the client reconnects on its own).
+    // A failed start is retried instead of ending the task for good.
+    while (1) {
+        xEventGroupWaitBits(g_events, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
+        if (mqtt_start() == ESP_OK) break;
+        ESP_LOGE(TAG, "No se pudo arrancar el cliente MQTT; reintento en %d s.",
+                 MQTT_START_RETRY_MS / 1000);
+        vTaskDelay(pdMS_TO_TICKS(MQTT_START_RETRY_MS));
     }
 
     TickType_t last_wake = xTaskGetTickCount();

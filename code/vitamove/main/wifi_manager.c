@@ -22,36 +22,17 @@
 static const char *TAG = "VitaMove_WiFi";
 
 // ============================================================================
-// CONFIGURACIÓN POR DEFECTO (si no está definida en app_config.h)
+// CONFIGURACIÓN (app_config.h es la única fuente de credenciales)
 // ============================================================================
-#ifdef WIFI_SSID
-  #ifndef WIFI_SSID_1
-    #define WIFI_SSID_1 WIFI_SSID
-  #endif
-  #ifndef WIFI_PASS_1
-    #define WIFI_PASS_1 WIFI_PASS
-  #endif
+#if !defined(WIFI_SSID_HOME) || !defined(WIFI_PASS_HOME) || \
+    !defined(WIFI_SSID_HOTSPOT) || !defined(WIFI_PASS_HOTSPOT)
+  #error "Define WIFI_SSID_HOME/WIFI_PASS_HOME y WIFI_SSID_HOTSPOT/WIFI_PASS_HOTSPOT en app_config.h"
 #endif
 
-#ifndef WIFI_SSID_1
-  #define WIFI_SSID_1 "SBC"
-#endif
-#ifndef WIFI_PASS_1
-  #define WIFI_PASS_1 "SBCwifi$"
+#ifndef WIFI_RETRIES_PER_NET
+  #define WIFI_RETRIES_PER_NET  3
 #endif
 
-#ifndef WIFI_SSID_2
-  #define WIFI_SSID_2 "TU_HOTSPOT_MOVIL"
-#endif
-#ifndef WIFI_PASS_2
-  #define WIFI_PASS_2 "TU_PASSWORD_2"
-#endif
-
-#ifndef TZ_SPAIN
-  #define TZ_SPAIN "CET-1CEST,M3.5.0,M10.5.0/3"
-#endif
-
-#define MAX_RETRIES_PER_NET     3
 #define RECONNECT_DELAY_US      (3000ULL * 1000ULL) // 3 segundos entre intentos
 
 typedef struct {
@@ -59,14 +40,17 @@ typedef struct {
     const char *pass;
 } wifi_candidate_t;
 
-// Lista ordenada por prioridad (0 = máxima prioridad)
+// Lista ordenada por prioridad (0 = máxima prioridad): 1º hogar, 2º hotspot del móvil
 static const wifi_candidate_t s_networks[] = {
-    { WIFI_SSID_1, WIFI_PASS_1 },
-    { WIFI_SSID_2, WIFI_PASS_2 },
+    { WIFI_SSID_HOME,    WIFI_PASS_HOME    },
+    { WIFI_SSID_HOTSPOT, WIFI_PASS_HOTSPOT },
 };
 
 #define NUM_NETWORKS (sizeof(s_networks) / sizeof(s_networks[0]))
 
+// s_current_net_idx / s_retry_count are touched from the event loop task, the
+// esp_timer task and callers of wifi_force_reconnect(): protect with a spinlock
+static portMUX_TYPE       s_lock            = portMUX_INITIALIZER_UNLOCKED;
 static size_t             s_current_net_idx = 0;
 static int                s_retry_count     = 0;
 static esp_timer_handle_t s_reconnect_timer = NULL;
@@ -84,6 +68,7 @@ static bool is_valid_ssid(const char *ssid)
     // Ignorar credenciales de ejemplo sin configurar
     if (strncmp(ssid, "TU_WIFI", 7) == 0 ||
         strncmp(ssid, "TU_HOTSPOT", 10) == 0 ||
+        strcmp(ssid, "PLACEHOLDER") == 0 ||
         strcmp(ssid, "SSID_1") == 0 ||
         strcmp(ssid, "SSID_2") == 0 ||
         strcmp(ssid, "YOUR_SSID") == 0) {
@@ -103,7 +88,7 @@ static int find_next_valid_network(size_t start_idx)
     return -1;
 }
 
-static esp_err_t apply_network_config(size_t idx)
+static esp_err_t apply_network_config(size_t idx, int attempt)
 {
     wifi_config_t wifi_cfg = { 0 };
     strlcpy((char *)wifi_cfg.sta.ssid, s_networks[idx].ssid, sizeof(wifi_cfg.sta.ssid));
@@ -117,9 +102,30 @@ static esp_err_t apply_network_config(size_t idx)
     wifi_cfg.sta.pmf_cfg.required = false;
 
     ESP_LOGI(TAG, "Intentando conectar a red [%u]: '%s' (intento %d/%d)...",
-             (unsigned)idx, s_networks[idx].ssid, s_retry_count + 1, MAX_RETRIES_PER_NET);
+             (unsigned)idx, s_networks[idx].ssid, attempt + 1, WIFI_RETRIES_PER_NET);
 
     return esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg);
+}
+
+// Selects a valid network starting at start_idx, applies it and connects
+static void connect_from(size_t start_idx, bool reset_retries)
+{
+    int valid_idx = find_next_valid_network(start_idx);
+    if (valid_idx < 0) {
+        ESP_LOGW(TAG, "No hay redes WiFi válidas configuradas (revisa WIFI_SSID_HOME/HOTSPOT en app_config.h).");
+        return;
+    }
+
+    int attempt;
+    portENTER_CRITICAL(&s_lock);
+    s_current_net_idx = (size_t)valid_idx;
+    if (reset_retries) s_retry_count = 0;
+    attempt = s_retry_count;
+    portEXIT_CRITICAL(&s_lock);
+
+    if (apply_network_config((size_t)valid_idx, attempt) == ESP_OK) {
+        esp_wifi_connect();
+    }
 }
 
 // ============================================================================
@@ -139,13 +145,15 @@ static void time_sync_notification_cb(struct timeval *tv)
     localtime_r(&now, &timeinfo);
 
     if (timeinfo.tm_year + 1900 >= 2025) {
-        vm_state_set_time(&timeinfo);
+        // rtc_set_time also updates the shared state; if the RTC is not ready
+        // yet, task_rtc copies the (now valid) system time to it later.
         if (rtc_set_time(&timeinfo) == ESP_OK) {
             ESP_LOGI(TAG, "Hora SNTP sincronizada con RTC (España): %02d/%02d/%04d %02d:%02d:%02d",
                      timeinfo.tm_mday, timeinfo.tm_mon + 1, timeinfo.tm_year + 1900,
                      timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
         } else {
-            ESP_LOGW(TAG, "Hora SNTP obtenida, pero fallo al escribir en RTC PCF8563.");
+            vm_state_set_time(&timeinfo);
+            ESP_LOGW(TAG, "Hora SNTP obtenida; el RTC PCF8563 se actualizará cuando esté listo.");
         }
     }
 }
@@ -177,16 +185,11 @@ static void start_sntp_sync(void)
 static void reconnect_timer_cb(void *arg)
 {
     (void)arg;
-    int valid_idx = find_next_valid_network(s_current_net_idx);
-    if (valid_idx < 0) {
-        ESP_LOGW(TAG, "No hay redes WiFi válidas configuradas (revisa WIFI_SSID_1/2 en app_config.h).");
-        return;
-    }
-
-    s_current_net_idx = (size_t)valid_idx;
-    if (apply_network_config(s_current_net_idx) == ESP_OK) {
-        esp_wifi_connect();
-    }
+    size_t idx;
+    portENTER_CRITICAL(&s_lock);
+    idx = s_current_net_idx;
+    portEXIT_CRITICAL(&s_lock);
+    connect_from(idx, false);
 }
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
@@ -195,34 +198,26 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     (void)arg;
 
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        int valid_idx = find_next_valid_network(0);
-        if (valid_idx >= 0) {
-            s_current_net_idx = (size_t)valid_idx;
-            s_retry_count = 0;
-            if (apply_network_config(s_current_net_idx) == ESP_OK) {
-                esp_wifi_connect();
-            }
-        } else {
-            ESP_LOGW(TAG, "Ninguna red WiFi configurada en app_config.h; WiFi en espera.");
-        }
+        connect_from(0, true);
 
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *disc = (wifi_event_sta_disconnected_t *)event_data;
-        ESP_LOGW(TAG, "Desconectado de WiFi (motivo=%d).", disc ? disc->reason : -1);
+        ESP_LOGW(TAG, "Desconectado de WiFi (motivo=%d).", disc ? (int)disc->reason : -1);
 
         if (g_events) {
             xEventGroupClearBits(g_events, WIFI_CONNECTED_BIT);
         }
         vm_state_set_wifi(false, NULL, 0);
 
+        // After WIFI_RETRIES_PER_NET failures, move to the next network
+        portENTER_CRITICAL(&s_lock);
         s_retry_count++;
-        if (s_retry_count >= MAX_RETRIES_PER_NET) {
+        bool next_net = s_retry_count >= WIFI_RETRIES_PER_NET;
+        if (next_net) {
             s_retry_count = 0;
-            int next_idx = find_next_valid_network((s_current_net_idx + 1) % NUM_NETWORKS);
-            if (next_idx >= 0) {
-                s_current_net_idx = (size_t)next_idx;
-            }
+            s_current_net_idx = (s_current_net_idx + 1) % NUM_NETWORKS;
         }
+        portEXIT_CRITICAL(&s_lock);
 
         if (s_reconnect_timer) {
             esp_timer_stop(s_reconnect_timer);
@@ -233,14 +228,18 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         ESP_LOGI(TAG, "IP obtenida: " IPSTR, IP2STR(&event->ip_info.ip));
 
+        size_t idx;
+        portENTER_CRITICAL(&s_lock);
         s_retry_count = 0;
+        idx = s_current_net_idx;
+        portEXIT_CRITICAL(&s_lock);
 
         wifi_ap_record_t ap_info = { 0 };
         if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
             vm_state_set_wifi(true, (const char *)ap_info.ssid, ap_info.rssi);
             ESP_LOGI(TAG, "Conectado a '%s' (RSSI: %d dBm).", ap_info.ssid, ap_info.rssi);
         } else {
-            vm_state_set_wifi(true, s_networks[s_current_net_idx].ssid, 0);
+            vm_state_set_wifi(true, s_networks[idx].ssid, 0);
         }
 
         if (g_events) {
@@ -294,7 +293,9 @@ bool wifi_is_connected(void)
 
 void wifi_force_reconnect(void)
 {
+    portENTER_CRITICAL(&s_lock);
     s_current_net_idx = 0;
-    s_retry_count = 0;
+    s_retry_count = -1;   // the disconnect event increments it back to 0
+    portEXIT_CRITICAL(&s_lock);
     esp_wifi_disconnect();
 }

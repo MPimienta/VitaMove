@@ -42,6 +42,9 @@ static vm_ui_t s_ui;
 static esp_lcd_panel_handle_t s_lcd_panel = NULL;
 static bool s_display_awake = false;
 
+// Must be called with the LVGL port lock held: the panel on/off command uses the
+// same SPI device as LVGL's flush, and SPI transactions on one device are not
+// safe from two tasks at once.
 static void display_set_power(bool on)
 {
     if (s_display_awake == on) return;
@@ -89,10 +92,13 @@ static void ui_create(lv_disp_t *disp)
     lv_obj_set_style_text_color(s_ui.lbl_bat, lv_color_hex(0x58A6FF), 0);
     lv_obj_align(s_ui.lbl_bat, LV_ALIGN_TOP_RIGHT, -10, 8);
 
+#if VM_POWER_DEBUG_SCREEN
+    // Debug only: raw PMU values under the top bar (see app_state.h)
     s_ui.lbl_energy = lv_label_create(scr);
-    lv_label_set_text(s_ui.lbl_energy, "Bateria: sin lectura");
+    lv_label_set_text(s_ui.lbl_energy, "");
     lv_obj_set_style_text_color(s_ui.lbl_energy, lv_color_hex(0x8B949E), 0);
     lv_obj_align(s_ui.lbl_energy, LV_ALIGN_TOP_MID, 0, 30);
+#endif
 
     // Bloque central: Hora grande + Segundos + Fecha
     s_ui.lbl_time = lv_label_create(scr);
@@ -154,6 +160,45 @@ static void ui_create(lv_disp_t *disp)
     lv_obj_center(lbl_btn);
 }
 
+// ----------------------------------------------------------------------------
+// Update helpers: LVGL invalidates (redraws + sends over SPI) on every setter
+// call, even with an identical value. ui_refresh runs every 250 ms, so only
+// touch objects whose content actually changes. Each returns true if changed.
+// ----------------------------------------------------------------------------
+static bool set_text(lv_obj_t *obj, const char *txt)
+{
+    const char *cur = lv_label_get_text(obj);
+    if (cur && strcmp(cur, txt) == 0) return false;
+    lv_label_set_text(obj, txt);
+    return true;
+}
+
+static void set_text_color(lv_obj_t *obj, uint32_t hex)
+{
+    lv_color_t c = lv_color_hex(hex);
+    if (lv_color_to32(lv_obj_get_style_text_color(obj, LV_PART_MAIN)) != lv_color_to32(c)) {
+        lv_obj_set_style_text_color(obj, c, 0);
+    }
+}
+
+static void set_card_colors(lv_obj_t *obj, uint32_t bg_hex, uint32_t border_hex)
+{
+    lv_color_t bg = lv_color_hex(bg_hex), border = lv_color_hex(border_hex);
+    if (lv_color_to32(lv_obj_get_style_bg_color(obj, LV_PART_MAIN)) != lv_color_to32(bg)) {
+        lv_obj_set_style_bg_color(obj, bg, 0);
+    }
+    if (lv_color_to32(lv_obj_get_style_border_color(obj, LV_PART_MAIN)) != lv_color_to32(border)) {
+        lv_obj_set_style_border_color(obj, border, 0);
+    }
+}
+
+static void set_hidden(lv_obj_t *obj, bool hidden)
+{
+    if (lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN) == hidden) return;
+    if (hidden) lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    else        lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void ui_refresh(void)
 {
     static const char *DIAS[]  = { "Dom", "Lun", "Mar", "Mie", "Jue", "Vie", "Sab" };
@@ -165,81 +210,84 @@ static void ui_refresh(void)
 
     // WiFi
     if (s.wifi_connected) {
-        lv_label_set_text(s_ui.lbl_wifi, "WiFi OK");
-        lv_obj_set_style_text_color(s_ui.lbl_wifi, lv_color_hex(0x3FB950), 0);
+        set_text(s_ui.lbl_wifi, "WiFi OK");
+        set_text_color(s_ui.lbl_wifi, 0x3FB950);
     } else {
-        lv_label_set_text(s_ui.lbl_wifi, "Sin WiFi");
-        lv_obj_set_style_text_color(s_ui.lbl_wifi, lv_color_hex(0xF85149), 0);
+        set_text(s_ui.lbl_wifi, "Sin WiFi");
+        set_text_color(s_ui.lbl_wifi, 0xF85149);
     }
 
     // GPS (vía BLE)
     if (s.gps_valid) {
-        lv_label_set_text(s_ui.lbl_gps, "GPS OK");
-        lv_obj_set_style_text_color(s_ui.lbl_gps, lv_color_hex(0x3FB950), 0);
+        set_text(s_ui.lbl_gps, "GPS OK");
+        set_text_color(s_ui.lbl_gps, 0x3FB950);
     } else {
-        lv_label_set_text(s_ui.lbl_gps, "BLE --");
-        lv_obj_set_style_text_color(s_ui.lbl_gps, lv_color_hex(0x8B949E), 0);
+        set_text(s_ui.lbl_gps, "BLE --");
+        set_text_color(s_ui.lbl_gps, 0x8B949E);
     }
 
     // Batería
+    // "~" = approximate, estimated from the battery voltage (gauge had no data)
     if (s.battery_valid)
-        snprintf(buf, sizeof(buf), "%u%%%s", s.battery_pct, s.charging ? "+" : "");
+        snprintf(buf, sizeof(buf), "%s%u%%%s", s.battery_from_voltage ? "~" : "",
+                 s.battery_pct, s.charging ? "+" : "");
     else snprintf(buf, sizeof(buf), "--%%");
-    lv_label_set_text(s_ui.lbl_bat, buf);
-    lv_obj_set_style_text_color(s_ui.lbl_bat,
-        (s.battery_valid && s.battery_pct <= 20 && !s.charging) ? lv_color_hex(0xF85149) : lv_color_hex(0x58A6FF), 0);
+    set_text(s_ui.lbl_bat, buf);
+    set_text_color(s_ui.lbl_bat,
+        (s.battery_valid && s.battery_pct <= 20 && !s.charging) ? 0xF85149 : 0x58A6FF);
 
-    // Power source first: USB/charging are known even without a valid gauge reading
-    if (s.charging) snprintf(buf, sizeof(buf), "Cargando");
-    else if (s.usb_connected) snprintf(buf, sizeof(buf), "%s",
-        strcmp(s.battery_state, "full") == 0 ? "Completa - USB" : "Alimentacion USB");
-    else if (!s.battery_valid) snprintf(buf, sizeof(buf), "Bateria: sin lectura");
-    else if (s.battery_remaining_min < 0) snprintf(buf, sizeof(buf), "Autonomia: calculando...");
-    else snprintf(buf, sizeof(buf), "Aprox. %dh %02dmin", s.battery_remaining_min / 60, s.battery_remaining_min % 60);
-    lv_label_set_text(s_ui.lbl_energy, buf);
+    // Only the percentage is shown ("+" = charging, "~" = estimated from voltage).
+    // Charging state and autonomy are still sent in the telemetry.
+#if VM_POWER_DEBUG_SCREEN
+    set_text(s_ui.lbl_energy, s.power_debug);
+#endif
 
     // Reloj RTC
     if (s.time_valid) {
         snprintf(buf, sizeof(buf), "%02d:%02d", s.rtc_time.tm_hour, s.rtc_time.tm_min);
-        lv_label_set_text(s_ui.lbl_time, buf);
+        bool time_changed = set_text(s_ui.lbl_time, buf);
 
         snprintf(buf, sizeof(buf), ":%02d", s.rtc_time.tm_sec);
-        lv_label_set_text(s_ui.lbl_sec, buf);
+        set_text(s_ui.lbl_sec, buf);
+
+        // lv_obj_align_to() is a one-shot in LVGL 8: re-anchor the seconds when
+        // the width of the time label may have changed
+        if (time_changed) {
+            lv_obj_update_layout(s_ui.lbl_time);
+            lv_obj_align_to(s_ui.lbl_sec, s_ui.lbl_time, LV_ALIGN_OUT_RIGHT_BOTTOM, 4, -6);
+        }
 
         int wday = (s.rtc_time.tm_wday >= 0 && s.rtc_time.tm_wday < 7) ? s.rtc_time.tm_wday : 0;
         int mon  = (s.rtc_time.tm_mon  >= 0 && s.rtc_time.tm_mon  < 12) ? s.rtc_time.tm_mon : 0;
         snprintf(buf, sizeof(buf), "%s, %02d %s %04d",
                  DIAS[wday], s.rtc_time.tm_mday, MESES[mon], s.rtc_time.tm_year + 1900);
-        lv_label_set_text(s_ui.lbl_date, buf);
+        set_text(s_ui.lbl_date, buf);
     }
 
     // Recordatorio activo vs estado de actividad
     if (s.alarm_triggered) {
-        lv_obj_set_style_bg_color(s_ui.card_status, lv_color_hex(0x3D1E20), 0);
-        lv_obj_set_style_border_color(s_ui.card_status, lv_color_hex(0xF85149), 0);
-        lv_label_set_text(s_ui.lbl_activity, "RECORDATORIO:");
-        lv_obj_set_style_text_color(s_ui.lbl_activity, lv_color_hex(0xFFA657), 0);
-        lv_label_set_text(s_ui.lbl_reminder, s.alarm_label);
-        lv_obj_clear_flag(s_ui.btn_dismiss, LV_OBJ_FLAG_HIDDEN);
+        set_card_colors(s_ui.card_status, 0x3D1E20, 0xF85149);
+        set_text(s_ui.lbl_activity, "RECORDATORIO:");
+        set_text_color(s_ui.lbl_activity, 0xFFA657);
+        set_text(s_ui.lbl_reminder, s.alarm_label);
+        set_hidden(s_ui.btn_dismiss, false);
     } else {
-        lv_obj_set_style_bg_color(s_ui.card_status, lv_color_hex(0x161B22), 0);
-        lv_obj_set_style_border_color(s_ui.card_status, lv_color_hex(0x30363D), 0);
-        lv_obj_add_flag(s_ui.btn_dismiss, LV_OBJ_FLAG_HIDDEN);
+        set_card_colors(s_ui.card_status, 0x161B22, 0x30363D);
+        set_hidden(s_ui.btn_dismiss, true);
 
         int32_t mag2 = (int32_t)s.accel_x * s.accel_x +
                        (int32_t)s.accel_y * s.accel_y +
                        (int32_t)s.accel_z * s.accel_z;
         bool moving = (mag2 > 1350000L || (mag2 > 0 && mag2 < 750000L));
-        lv_label_set_text(s_ui.lbl_activity, moving ? "Actividad: En movimiento" : "Actividad: En reposo");
-        lv_obj_set_style_text_color(s_ui.lbl_activity,
-            moving ? lv_color_hex(0x3FB950) : lv_color_hex(0x8B949E), 0);
+        set_text(s_ui.lbl_activity, moving ? "Actividad: En movimiento" : "Actividad: En reposo");
+        set_text_color(s_ui.lbl_activity, moving ? 0x3FB950 : 0x8B949E);
 
         if (s.alarm_enabled) {
             snprintf(buf, sizeof(buf), "Aviso %02u:%02u - %s",
                      s.alarm_hour, s.alarm_min, s.alarm_label);
-            lv_label_set_text(s_ui.lbl_reminder, buf);
+            set_text(s_ui.lbl_reminder, buf);
         } else {
-            lv_label_set_text(s_ui.lbl_reminder, "Sin avisos pendientes");
+            set_text(s_ui.lbl_reminder, "Sin avisos pendientes");
         }
     }
 }
@@ -332,9 +380,9 @@ void task_display(void *pvParameters)
         ui_create(disp);
         ui_refresh();
         lv_disp_trig_activity(disp);
+        display_set_power(true);
         lvgl_port_unlock();
     }
-    display_set_power(true);
 
     // 5. Bucle de refresco y suspensión por inactividad
     while (1) {
@@ -348,8 +396,8 @@ void task_display(void *pvParameters)
                 if (inactive_ms < 250 || external_wake) {
                     lv_disp_trig_activity(disp);
                     ui_refresh();
-                    lvgl_port_unlock();
                     display_set_power(true);
+                    lvgl_port_unlock();
                     vTaskDelay(pdMS_TO_TICKS(150));
                     continue;
                 }
@@ -362,8 +410,8 @@ void task_display(void *pvParameters)
 
                 vm_state_t st = vm_state_get();
                 if (!st.alarm_triggered && inactive_ms >= DISPLAY_TIMEOUT_MS) {
-                    lvgl_port_unlock();
                     display_set_power(false);
+                    lvgl_port_unlock();
                     vTaskDelay(pdMS_TO_TICKS(150));
                     continue;
                 }

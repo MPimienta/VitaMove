@@ -8,7 +8,7 @@
 
 #include "board_config.h"
 
-static const char *TAG = "VitaMove_Main";
+static const char *TAG = "VitaMove_HW";
 
 // ============================================================================
 // HANDLES
@@ -101,7 +101,7 @@ void init_gpios(void) {
     gpio_config(&io_conf_out);
 
     gpio_set_level(MOTOR_PIN, 0); // Turn off motor
-    gpio_set_level(TFT_BL,0);	
+    gpio_set_level(TFT_BL, 0);
 }
 
 // Check what I2C devices answer (initial_diagnosis)

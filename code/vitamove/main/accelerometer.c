@@ -43,8 +43,11 @@ void task_accelerometer(void *pvParameters)
             }
 
 #if ACCEL_LOG_EVERY_N_SAMPLES > 0
+            // Debug level: hidden by default. To see it, call
+            // esp_log_level_set("VitaMove_Accel", ESP_LOG_DEBUG) and make sure the
+            // maximum log level in menuconfig includes Debug.
             if (++samples % ACCEL_LOG_EVERY_N_SAMPLES == 0) {
-                ESP_LOGI(TAG, "accel x=%d y=%d z=%d", x, y, z);
+                ESP_LOGD(TAG, "accel x=%d y=%d z=%d", x, y, z);
             }
 #else
             (void)samples;

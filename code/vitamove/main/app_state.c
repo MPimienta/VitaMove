@@ -32,6 +32,7 @@ vm_state_t vm_state_get(void)
     if (!copy.battery_valid) {
         copy.battery_pct = 0;
         copy.battery_remaining_min = -1;
+        copy.battery_from_voltage = false;
     }
     return copy;
 }
@@ -116,15 +117,24 @@ void vm_display_wake(void)
 }
 
 void vm_state_set_energy(bool valid, uint8_t pct, bool charging, bool usb,
-                         const char *state, int remaining_min, int64_t sample_ms)
+                         const char *state, int remaining_min, int64_t sample_ms,
+                         bool from_voltage)
 {
     xSemaphoreTake(g_state_mutex, portMAX_DELAY);
     g_state.battery_valid = valid;
+    g_state.battery_from_voltage = valid && from_voltage;
     g_state.battery_pct = valid ? pct : 0;
     g_state.charging = charging;          // valid even if the gauge is not
     g_state.usb_connected = usb;
     g_state.battery_remaining_min = valid ? remaining_min : -1;
     g_state.battery_sample_ms = sample_ms;
     strlcpy(g_state.battery_state, state ? state : "unknown", sizeof(g_state.battery_state));
+    xSemaphoreGive(g_state_mutex);
+}
+
+void vm_state_set_power_debug(const char *txt)
+{
+    xSemaphoreTake(g_state_mutex, portMAX_DELAY);
+    strlcpy(g_state.power_debug, txt ? txt : "", sizeof(g_state.power_debug));
     xSemaphoreGive(g_state_mutex);
 }
