@@ -19,7 +19,10 @@
 #define THINGSBOARD_PORT        1883
 #define ACCESS_TOKEN            "rYqpdzYL5OiOXWl3NZoO"
 #define TELEMETRY_TOPIC         "v1/devices/me/telemetry"
-#define TELEMETRY_PERIOD_MS     30000
+#define TELEMETRY_PERIOD_MS     30000   // one batch every 30 s
+#define TELEMETRY_BATCH_MAX     20      // activity windows per MQTT message
+#define TELEMETRY_MAX_MSGS_PER_CYCLE 6  // to empty a backlog after an outage
+#define MQTT_OUT_BUFFER_SIZE    4096    // a full batch is ~3 KB of JSON
 
 // WiFi
 #define WIFI_RETRIES_PER_NET    3
@@ -33,3 +36,13 @@
 
 #define ACCEL_READ_PERIOD_MS        100     // BMA423 period
 #define ACCEL_LOG_EVERY_N_SAMPLES   10
+
+// Activity windows (activity.c): readings summarised every ACTIVITY_WINDOW_MS
+// and sent in batches with their own timestamp.
+#define ACTIVITY_WINDOW_MS          10000   // one data point every 10 s
+#define ACTIVITY_BUFFER_WINDOWS     360     // 1 h without connection (~14 KB)
+// Activity level from ENMO (milli-g). Rough starting values for a wrist
+// sensor; tune them with your own recordings.
+#define ACTIVITY_LIGHT_MG           45
+#define ACTIVITY_MODERATE_MG        100
+#define ACTIVITY_VIGOROUS_MG        430

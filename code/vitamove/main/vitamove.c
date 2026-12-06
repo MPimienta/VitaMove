@@ -23,6 +23,7 @@
 #include "ota_manager.h"
 #include "telemetry.h"
 #include "accelerometer.h"
+#include "activity.h"
 #include "rtc.h"
 #include "display.h"
 
@@ -59,6 +60,12 @@ void app_main(void)
     if (!g_state_mutex || !g_events || !g_cmd_queue) {
         ESP_LOGE(TAG, "No hay memoria para las primitivas de FreeRTOS.");
         critical_ok = false;
+    }
+
+    // --- Activity buffer (accelerometer -> telemetry) ---
+    // Not critical: without it the watch works, but activity is not sent.
+    if (!activity_init()) {
+        ESP_LOGE(TAG, "Sin memoria para el buffer de actividad; no se enviará actividad.");
     }
 
     // --- Pila de red ---

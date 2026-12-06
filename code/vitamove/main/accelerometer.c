@@ -6,11 +6,13 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_err.h"
+#include "esp_timer.h"
 
 #include "app_config.h"
 #include "app_state.h"
 #include "hw_init.h"
 #include "bma423.h"
+#include "activity.h"
 
 static const char *TAG = "VitaMove_Accel";
 
@@ -36,6 +38,7 @@ void task_accelerometer(void *pvParameters)
 
         if (err == ESP_OK) {
             vm_state_set_accel(x, y, z);
+            activity_add_sample(x, y, z, esp_timer_get_time() / 1000);
 
             if (read_failing) {
                 ESP_LOGI(TAG, "BMA423: lectura recuperada.");
