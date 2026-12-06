@@ -14,24 +14,27 @@
 #include "nvs_flash.h"
 
 #include "app_config.h"
+#include "board_config.h"
 #include "app_state.h"
 #include "hw_init.h"
 #include "pmu.h"
+#include "power_management.h"
 #include "wifi_manager.h"
 #include "ota_manager.h"
 #include "telemetry.h"
 #include "microphone.h"
+#include "accelerometer.h"
+#include "activity.h"
+#include "rtc.h"
+#include "display.h"
 
 static const char *TAG = "VitaMove_Main";
 
 // ============================================================================
 // TODO: TAREAS PENDIENTES (esqueletos)
 // ============================================================================
-void task_accelerometer(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(1000)); } }
-void task_display(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(500)); } }
-void task_rtc(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(1000)); } }
 void task_ble(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(1000)); } }
-void task_power_management(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(5000)); } }
+
 
 void app_main(void)
 {
@@ -57,6 +60,12 @@ void app_main(void)
     if (!g_state_mutex || !g_events || !g_cmd_queue) {
         ESP_LOGE(TAG, "No hay memoria para las primitivas de FreeRTOS.");
         critical_ok = false;
+    }
+
+    // --- Activity buffer (accelerometer -> telemetry) ---
+    // Not critical: without it the watch works, but activity is not sent.
+    if (!activity_init()) {
+        ESP_LOGE(TAG, "Sin memoria para el buffer de actividad; no se enviará actividad.");
     }
 
     // --- Pila de red ---

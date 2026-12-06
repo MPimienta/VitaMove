@@ -9,22 +9,45 @@
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_http_client.h"
 #include "esp_https_ota.h"
 #include "esp_ota_ops.h"
 #include "esp_crt_bundle.h"
+#include "nvs.h"
 
 #include "app_config.h"
 #include "app_state.h"
 
-static const char *TAG = "VitaMove_Main";
+static const char *TAG = "VitaMove_OTA";
 
 // ============================================================================
 // OTA (Task 1): validation/rollback, version check and update
+// Requires CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y for the rollback part.
 // ============================================================================
 
-// If recently updated firmware starts OK, confirm, else rollback
-// Requires CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+// A new image is confirmed once the network path to the OTA server works.
+// If no network is available for this long, it is confirmed anyway so that a
+// watch that is simply out of WiFi range does not roll back on its next reboot.
+#define OTA_CONFIRM_FALLBACK_MS     (30LL * 60LL * 1000LL)
+#define OTA_PENDING_RETRY_MS        60000   // retry period while awaiting confirmation
+
+#define OTA_NVS_NAMESPACE           "ota"
+#define OTA_NVS_KEY_TARGET          "target"   // last version.txt value installed
+
+static bool s_pending_verify = false;
+
+static void ota_mark_valid(const char *reason)
+{
+    if (!s_pending_verify) return;
+    if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+        ESP_LOGI(TAG, "OTA: firmware nuevo validado (%s).", reason);
+    } else {
+        ESP_LOGE(TAG, "OTA: no se pudo validar el firmware.");
+    }
+    s_pending_verify = false;
+}
+
 void ota_confirm_or_rollback(bool healthy)
 {
     const esp_partition_t *running = esp_ota_get_running_partition();
@@ -32,13 +55,14 @@ void ota_confirm_or_rollback(bool healthy)
     if (esp_ota_get_state_partition(running, &state) != ESP_OK) return;
     if (state != ESP_OTA_IMG_PENDING_VERIFY) return;
 
-    if (healthy) {
-        ESP_LOGI(TAG, "OTA: firmware nuevo validado.");
-        esp_ota_mark_app_valid_cancel_rollback();
-    } else {
+    if (!healthy) {
         ESP_LOGE(TAG, "OTA: fallo crítico en el arranque, volviendo al firmware anterior.");
         esp_ota_mark_app_invalid_rollback_and_reboot();
+        return;
     }
+    // Healthy boot is not enough: task_ota confirms once WiFi + OTA server work
+    s_pending_verify = true;
+    ESP_LOGI(TAG, "OTA: firmware nuevo pendiente de validación (esperando red).");
 }
 
 static bool version_is_newer(const char *remote, const char *local)
@@ -70,7 +94,7 @@ static esp_err_t ota_fetch_remote_version(char *out, size_t len)
 
     esp_http_client_fetch_headers(client);
     int status = esp_http_client_get_status_code(client);
-    int n = (status == 200) ? esp_http_client_read(client, out, len - 1) : -1;
+    int n = (status == 200) ? esp_http_client_read(client, out, (int)len - 1) : -1;
 
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
@@ -81,16 +105,52 @@ static esp_err_t ota_fetch_remote_version(char *out, size_t len)
     return ESP_OK;
 }
 
-static void ota_check_and_update(void)
+// NVS record of the last version.txt value that was installed
+static bool nvs_get_target(char *out, size_t len)
+{
+    nvs_handle_t h;
+    if (nvs_open(OTA_NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return false;
+    size_t sz = len;
+    esp_err_t err = nvs_get_str(h, OTA_NVS_KEY_TARGET, out, &sz);
+    nvs_close(h);
+    return err == ESP_OK;
+}
+
+static void nvs_set_target(const char *version)
+{
+    nvs_handle_t h;
+    if (nvs_open(OTA_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_set_str(h, OTA_NVS_KEY_TARGET, version) == ESP_OK) nvs_commit(h);
+    nvs_close(h);
+}
+
+// Returns ESP_OK if the OTA server was reached (whether or not an update followed)
+static esp_err_t ota_check_and_update(void)
 {
     char remote[32];
-    if (ota_fetch_remote_version(remote, sizeof(remote)) != ESP_OK) {
+    esp_err_t err = ota_fetch_remote_version(remote, sizeof(remote));
+    if (err != ESP_OK) {
         ESP_LOGW(TAG, "OTA: no se pudo consultar la versión remota.");
-        return;
+        return err;
     }
-    ESP_LOGI(TAG, "OTA: versión actual %s, remota %s", CURRENT_FW_VERSION, remote);
 
-    if (!version_is_newer(remote, CURRENT_FW_VERSION)) return;
+    // Network + TLS + server work: the running image is good. This must happen
+    // before any update, since an image pending verification cannot start an OTA.
+    ota_mark_valid("red y servidor OTA verificados");
+
+    ESP_LOGI(TAG, "OTA: versión actual %s, remota %s", CURRENT_FW_VERSION, remote);
+    if (!version_is_newer(remote, CURRENT_FW_VERSION)) return ESP_OK;
+
+    // Loop guard: this version was already installed, yet the firmware still
+    // reports an older CURRENT_FW_VERSION (not bumped in the build) or the
+    // update was rolled back. Installing it again would loop forever.
+    char last_target[32];
+    if (nvs_get_target(last_target, sizeof(last_target)) && strcmp(last_target, remote) == 0) {
+        ESP_LOGE(TAG, "OTA: la versión %s ya se instaló, pero el firmware sigue informando %s "
+                      "(¿CURRENT_FW_VERSION sin actualizar o rollback?). No se reinstala.",
+                 remote, CURRENT_FW_VERSION);
+        return ESP_OK;
+    }
 
     ESP_LOGI(TAG, "OTA: descargando nueva versión...");
     esp_http_client_config_t http_cfg = {
@@ -101,22 +161,42 @@ static void ota_check_and_update(void)
     };
     esp_https_ota_config_t ota_cfg = { .http_config = &http_cfg };
 
-    esp_err_t err = esp_https_ota(&ota_cfg);
+    err = esp_https_ota(&ota_cfg);
     if (err == ESP_OK) {
+        nvs_set_target(remote);
         ESP_LOGI(TAG, "OTA: actualización correcta, reiniciando.");
         esp_restart();
     } else {
         ESP_LOGE(TAG, "OTA: fallo en la actualización (%s).", esp_err_to_name(err));
     }
+    return ESP_OK;
+}
+
+static bool confirm_fallback_reached(void)
+{
+    return esp_timer_get_time() / 1000 >= OTA_CONFIRM_FALLBACK_MS;
 }
 
 void task_ota(void *pvParameters)
 {
+    (void)pvParameters;
     while (1) {
-        // Wait for WiFi.
-        // When connecting for the first time, check on start
-        xEventGroupWaitBits(g_events, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
-        ota_check_and_update();
-        vTaskDelay(pdMS_TO_TICKS(OTA_CHECK_PERIOD_MS));
+        // While awaiting confirmation, wake up periodically to apply the fallback
+        TickType_t wait = s_pending_verify ? pdMS_TO_TICKS(OTA_PENDING_RETRY_MS) : portMAX_DELAY;
+        EventBits_t bits = xEventGroupWaitBits(g_events, WIFI_CONNECTED_BIT,
+                                               pdFALSE, pdTRUE, wait);
+        if (!(bits & WIFI_CONNECTED_BIT)) {
+            if (s_pending_verify && confirm_fallback_reached()) {
+                ota_mark_valid("sin red, pero estable 30 min");
+            }
+            continue;
+        }
+
+        // First connection: check on start; afterwards every OTA_CHECK_PERIOD_MS
+        esp_err_t err = ota_check_and_update();
+        if (err != ESP_OK && s_pending_verify && confirm_fallback_reached()) {
+            ota_mark_valid("servidor OTA inaccesible, pero estable 30 min");
+        }
+        vTaskDelay(pdMS_TO_TICKS(s_pending_verify ? OTA_PENDING_RETRY_MS : OTA_CHECK_PERIOD_MS));
     }
 }
