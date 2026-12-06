@@ -2,10 +2,13 @@
 
 // ============================================================================
 // PROJECT CONFIG
+// No WiFi passwords here: networks are entered from the phone (WiFi setup
+// mode) and stored on the watch. For development, optional preset networks
+// go in secrets.h (git-ignored, see secrets.example.h).
 // ============================================================================
 
 
-//TIME 
+//TIME
 #define TZ_SPAIN            "CET-1CEST,M3.5.0,M10.5.0/3"
 #define LCD_H_RES           240
 #define LCD_V_RES           240
@@ -18,11 +21,7 @@
 #define TELEMETRY_TOPIC         "v1/devices/me/telemetry"
 #define TELEMETRY_PERIOD_MS     30000
 
-// WiFi: priority 1 = home, prioriry 2 = hotspot
-#define WIFI_SSID_HOME          "SBC"
-#define WIFI_PASS_HOME          "SBCwifi$"
-#define WIFI_SSID_HOTSPOT       "PLACEHOLDER"
-#define WIFI_PASS_HOTSPOT       "PLACEHOLDER"
+// WiFi
 #define WIFI_RETRIES_PER_NET    3
 
 // OTA
@@ -33,5 +32,4 @@
 #define OTA_CHECK_PERIOD_MS     (6U * 60U * 60U * 1000U)   // every 6 horas
 
 #define ACCEL_READ_PERIOD_MS        100     // BMA423 period
-#define ACCEL_LOG_EVERY_N_SAMPLES   0
-
+#define ACCEL_LOG_EVERY_N_SAMPLES   10

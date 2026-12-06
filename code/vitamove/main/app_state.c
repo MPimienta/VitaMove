@@ -64,6 +64,15 @@ void vm_state_set_wifi(bool connected, const char *ssid, int8_t rssi)
     xSemaphoreGive(g_state_mutex);
 }
 
+void vm_state_set_wifi_setup(bool active, const char *ap_ssid, const char *ap_pass)
+{
+    xSemaphoreTake(g_state_mutex, portMAX_DELAY);
+    g_state.wifi_setup_active = active;
+    strlcpy(g_state.wifi_setup_ssid, (active && ap_ssid) ? ap_ssid : "", sizeof(g_state.wifi_setup_ssid));
+    strlcpy(g_state.wifi_setup_pass, (active && ap_pass) ? ap_pass : "", sizeof(g_state.wifi_setup_pass));
+    xSemaphoreGive(g_state_mutex);
+}
+
 void vm_state_set_time(const struct tm *t)
 {
     xSemaphoreTake(g_state_mutex, portMAX_DELAY);

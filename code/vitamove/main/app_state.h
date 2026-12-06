@@ -38,6 +38,9 @@ typedef struct {
     bool wifi_connected;
     int8_t wifi_rssi;
     char wifi_ssid[33];
+    bool wifi_setup_active;             // setup mode: watch's own network + web page
+    char wifi_setup_ssid[33];           // network the phone must join
+    char wifi_setup_pass[16];           // its password (shown on screen)
 
     //Reloj RTC y recordatorios
     struct tm rtc_time;
@@ -69,6 +72,7 @@ void vm_state_set_accel(int16_t x, int16_t y, int16_t z);
 void vm_state_set_location(double lat, double lon);
 
 void vm_state_set_wifi(bool connected, const char *ssid, int8_t rssi);
+void vm_state_set_wifi_setup(bool active, const char *ap_ssid, const char *ap_pass);
 void vm_state_set_time(const struct tm *t);
 void vm_state_set_alarm(uint8_t hour, uint8_t min, const char *label);
 void vm_state_clear_alarm(void);

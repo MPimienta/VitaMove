@@ -24,6 +24,8 @@
 
 static const char *TAG = "VitaMove_Display";
 
+#define WIFI_SETUP_URL_TEXT  "192.168.4.1"     // same as WIFI_PORTAL_IP_STR
+
 typedef struct {
     lv_obj_t *lbl_wifi;
     lv_obj_t *lbl_gps;
@@ -35,6 +37,7 @@ typedef struct {
     lv_obj_t *card_status;
     lv_obj_t *lbl_activity;
     lv_obj_t *lbl_reminder;
+    lv_obj_t *lbl_setup;        // 3rd card line, only in WiFi setup mode
     lv_obj_t *btn_dismiss;
 } vm_ui_t;
 
@@ -148,6 +151,12 @@ static void ui_create(lv_disp_t *disp)
     lv_obj_set_width(s_ui.lbl_reminder, 200);
     lv_obj_align(s_ui.lbl_reminder, LV_ALIGN_TOP_LEFT, 2, 26);
 
+    s_ui.lbl_setup = lv_label_create(s_ui.card_status);
+    lv_label_set_text(s_ui.lbl_setup, "");
+    lv_obj_set_style_text_color(s_ui.lbl_setup, lv_color_hex(0xC9D1D9), 0);
+    lv_obj_align(s_ui.lbl_setup, LV_ALIGN_TOP_LEFT, 2, 50);
+    lv_obj_add_flag(s_ui.lbl_setup, LV_OBJ_FLAG_HIDDEN);
+
     s_ui.btn_dismiss = lv_btn_create(s_ui.card_status);
     lv_obj_set_size(s_ui.btn_dismiss, 196, 30);
     lv_obj_align(s_ui.btn_dismiss, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -209,7 +218,10 @@ static void ui_refresh(void)
     char buf[64];
 
     // WiFi
-    if (s.wifi_connected) {
+    if (s.wifi_setup_active) {
+        set_text(s_ui.lbl_wifi, "Config WiFi");
+        set_text_color(s_ui.lbl_wifi, 0xFFA657);
+    } else if (s.wifi_connected) {
         set_text(s_ui.lbl_wifi, "WiFi OK");
         set_text_color(s_ui.lbl_wifi, 0x3FB950);
     } else {
@@ -264,15 +276,27 @@ static void ui_refresh(void)
         set_text(s_ui.lbl_date, buf);
     }
 
-    // Recordatorio activo vs estado de actividad
+    // Card: active reminder > WiFi setup instructions > activity + next reminder
     if (s.alarm_triggered) {
         set_card_colors(s_ui.card_status, 0x3D1E20, 0xF85149);
         set_text(s_ui.lbl_activity, "RECORDATORIO:");
         set_text_color(s_ui.lbl_activity, 0xFFA657);
         set_text(s_ui.lbl_reminder, s.alarm_label);
+        set_hidden(s_ui.lbl_setup, true);
         set_hidden(s_ui.btn_dismiss, false);
+    } else if (s.wifi_setup_active) {
+        set_card_colors(s_ui.card_status, 0x2D2410, 0xFFA657);
+        snprintf(buf, sizeof(buf), "Red: %s", s.wifi_setup_ssid);
+        set_text(s_ui.lbl_activity, buf);
+        set_text_color(s_ui.lbl_activity, 0xFFA657);
+        snprintf(buf, sizeof(buf), "Clave: %s", s.wifi_setup_pass);
+        set_text(s_ui.lbl_reminder, buf);
+        set_text(s_ui.lbl_setup, "Abre " WIFI_SETUP_URL_TEXT);
+        set_hidden(s_ui.lbl_setup, false);
+        set_hidden(s_ui.btn_dismiss, true);
     } else {
         set_card_colors(s_ui.card_status, 0x161B22, 0x30363D);
+        set_hidden(s_ui.lbl_setup, true);
         set_hidden(s_ui.btn_dismiss, true);
 
         int32_t mag2 = (int32_t)s.accel_x * s.accel_x +
@@ -409,7 +433,9 @@ void task_display(void *pvParameters)
                 ui_refresh();
 
                 vm_state_t st = vm_state_get();
-                if (!st.alarm_triggered && inactive_ms >= DISPLAY_TIMEOUT_MS) {
+                // Stay on during a reminder or while the WiFi setup instructions are shown
+                if (!st.alarm_triggered && !st.wifi_setup_active &&
+                    inactive_ms >= DISPLAY_TIMEOUT_MS) {
                     display_set_power(false);
                     lvgl_port_unlock();
                     vTaskDelay(pdMS_TO_TICKS(150));
