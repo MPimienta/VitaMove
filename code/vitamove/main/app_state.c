@@ -81,43 +81,6 @@ void vm_state_set_time(const struct tm *t)
     xSemaphoreGive(g_state_mutex);
 }
 
-void vm_state_set_alarm(uint8_t hour, uint8_t min, const char *label)
-{
-    xSemaphoreTake(g_state_mutex, portMAX_DELAY);
-    g_state.alarm_enabled = true;
-    g_state.alarm_triggered = false;
-    g_state.alarm_hour = hour;
-    g_state.alarm_min = min;
-    strlcpy(g_state.alarm_label, (label && label[0]) ? label : "Ejercicio / Medicacion",
-            sizeof(g_state.alarm_label));
-    xSemaphoreGive(g_state_mutex);
-}
-
-void vm_state_clear_alarm(void)
-{
-    xSemaphoreTake(g_state_mutex, portMAX_DELAY);
-    g_state.alarm_triggered = false;
-    xSemaphoreGive(g_state_mutex);
-}
-
-bool vm_state_evaluate_alarm(const struct tm *now, bool hw_af, int *last_triggered_min)
-{
-    bool fire_now = false;
-    xSemaphoreTake(g_state_mutex, portMAX_DELAY);
-    if (g_state.alarm_enabled &&
-        (hw_af || (now->tm_hour == g_state.alarm_hour && now->tm_min == g_state.alarm_min))) {
-        if (*last_triggered_min != now->tm_min) {
-            *last_triggered_min = now->tm_min;
-            g_state.alarm_triggered = true;
-            fire_now = true;
-        }
-    } else if (now->tm_min != g_state.alarm_min) {
-        *last_triggered_min = -1;
-    }
-    xSemaphoreGive(g_state_mutex);
-    return fire_now;
-}
-
 void vm_display_wake(void)
 {
     if (g_events) {

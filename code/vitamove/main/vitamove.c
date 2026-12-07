@@ -26,6 +26,7 @@
 #include "activity.h"
 #include "activity_catalog.h"
 #include "activity_session.h"
+#include "reminders.h"
 #include "rtc.h"
 #include "display.h"
 
@@ -74,6 +75,9 @@ void app_main(void)
     // After NVS: also closes a session that a reboot interrupted.
     activity_catalog_init();
     activity_session_init();
+
+    // --- Reminders set by the caregiver (saved list) ---
+    reminders_init();
 
     // --- Pila de red ---
     ESP_ERROR_CHECK(esp_netif_init());

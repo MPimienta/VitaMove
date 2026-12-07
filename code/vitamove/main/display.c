@@ -6,11 +6,12 @@
 #include "activity.h"
 #include "activity_session.h"
 #include "hw_init.h"
-#include "rtc.h"
+#include "reminders.h"
 #include "vibration.h"
 
 #include <stdio.h>
 #include <stdbool.h>
+#include <time.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -56,13 +57,12 @@ static const char *TAG = "VitaMove_Display";
 #define VM_TOUCH_DEBUG          0
 #endif
 
-// Reminder vibration: 3 pulses now, repeated every 30 s while the pop-up is
-// up, for at most 5 minutes (the pop-up itself stays until dismissed).
+// Reminder vibration: 3 pulses when it appears, repeated every 30 s for
+// VM_REMINDER_AWAKE_MS (the pop-up itself stays until dismissed).
 #define ALARM_VIBE_PULSES       3
 #define ALARM_VIBE_ON_MS        400
 #define ALARM_VIBE_OFF_MS       250
 #define ALARM_VIBE_REPEAT_MS    30000
-#define ALARM_VIBE_MAX_MS       (5 * 60 * 1000)
 
 // Activity session notices
 #define GOAL_VIBE_PULSES        2       // goal reached
@@ -95,33 +95,33 @@ static void display_set_power(bool on)
     }
 }
 
-// Runs inside an LVGL event (lock already held)
-static void on_reminder_dismissed(void)
+// Called every loop: checks the reminder schedule, then starts, repeats and
+// stops the vibration of the reminder on screen (each new one starts again).
+// Returns true if a reminder just became due (wake the screen).
+static bool reminders_update(void)
 {
-    vm_rtc_clear_reminder();
-    ESP_LOGI(TAG, "Recordatorio silenciado por el usuario.");
-}
-
-// Called every loop: starts, repeats and stops the reminder vibration
-static void alarm_vibration_update(bool alarm_active)
-{
-    static bool    was_active = false;
-    static int64_t started_ms = 0, last_ms = 0;
+    static uint32_t shown_seq = 0;
+    static int64_t  last_vibe_ms = 0;
     int64_t now = esp_timer_get_time() / 1000;
 
-    if (alarm_active) {
-        if (!was_active) {
-            started_ms = now;
-            last_ms = now - ALARM_VIBE_REPEAT_MS;       // vibrate right away
+    bool due = reminders_tick(time(NULL), now) > 0;
+
+    vm_reminder_active_t r;
+    if (reminders_get_active(&r)) {
+        if (r.seq != shown_seq) {               // a new one on screen
+            shown_seq = r.seq;
+            last_vibe_ms = now - ALARM_VIBE_REPEAT_MS;
+            due = true;
         }
-        if (now - last_ms >= ALARM_VIBE_REPEAT_MS && now - started_ms <= ALARM_VIBE_MAX_MS) {
+        if (now - last_vibe_ms >= ALARM_VIBE_REPEAT_MS && now - r.fired_ms <= VM_REMINDER_AWAKE_MS) {
             vibration_pattern(ALARM_VIBE_PULSES, ALARM_VIBE_ON_MS, ALARM_VIBE_OFF_MS);
-            last_ms = now;
+            last_vibe_ms = now;
         }
-    } else if (was_active) {
-        vibration_stop();
+    } else if (shown_seq) {
+        shown_seq = 0;
+        vibration_stop();                       // acknowledged
     }
-    was_active = alarm_active;
+    return due;
 }
 
 // Session goal / idle check / max time. Runs every loop, screen on or off.
@@ -271,7 +271,7 @@ void task_display(void *pvParameters)
 
     // 4. Build the face and switch the screen on
     if (lvgl_port_lock(0)) {
-        vm_ui_create(disp, on_reminder_dismissed);
+        vm_ui_create(disp);
         refresh_ui();
         lv_disp_trig_activity(disp);
         display_set_power(true);
@@ -283,8 +283,8 @@ void task_display(void *pvParameters)
         EventBits_t ev = xEventGroupClearBits(g_events, DISPLAY_WAKE_BIT);
         bool external_wake = (ev & DISPLAY_WAKE_BIT) != 0;
 
-        // Vibration and the session checks do not depend on the screen state
-        alarm_vibration_update(vm_state_get().alarm_triggered);
+        // Reminders and session checks run whether the screen is on or off
+        if (reminders_update()) external_wake = true;
         if (session_update()) external_wake = true;
 
         if (lvgl_port_lock(50)) {

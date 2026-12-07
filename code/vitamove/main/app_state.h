@@ -42,14 +42,9 @@ typedef struct {
     char wifi_setup_ssid[33];           // network the phone must join
     char wifi_setup_pass[16];           // its password (shown on screen)
 
-    //Reloj RTC y recordatorios
+    // Reloj RTC (los recordatorios están en reminders.c)
     struct tm rtc_time;
     bool time_valid;
-    bool alarm_enabled;
-    bool alarm_triggered;
-    uint8_t alarm_hour;
-    uint8_t alarm_min;
-    char alarm_label[32];
 } vm_state_t;
 
 extern SemaphoreHandle_t g_state_mutex;
@@ -74,9 +69,6 @@ void vm_state_set_location(double lat, double lon);
 void vm_state_set_wifi(bool connected, const char *ssid, int8_t rssi);
 void vm_state_set_wifi_setup(bool active, const char *ap_ssid, const char *ap_pass);
 void vm_state_set_time(const struct tm *t);
-void vm_state_set_alarm(uint8_t hour, uint8_t min, const char *label);
-void vm_state_clear_alarm(void);
-bool vm_state_evaluate_alarm(const struct tm *now, bool hw_af, int *last_triggered_min);
 void vm_display_wake(void);
 
 void vm_state_set_energy(bool valid, uint8_t pct, bool charging, bool usb,

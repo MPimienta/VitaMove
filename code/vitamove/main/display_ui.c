@@ -2,6 +2,7 @@
 #include "vm_fonts.h"
 #include "activity_catalog.h"
 #include "activity_session.h"
+#include "reminders.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -119,6 +120,10 @@ typedef struct {
     bool              confirm_stop;
     bool              wifi_hidden;  // setup pop-up hidden until setup ends
 
+    // Reminder on screen
+    uint32_t          reminder_seq;
+    int64_t           reminder_fired_ms;
+
     // Last inputs, to redraw at once after a tap
     vm_state_t            last_state;
     vm_activity_summary_t last_act;
@@ -127,7 +132,6 @@ typedef struct {
 } vm_ui_t;
 
 static vm_ui_t s_ui;
-static vm_ui_dismiss_cb_t s_on_dismiss;
 
 static void ui_redraw(void);
 
@@ -308,13 +312,31 @@ static void popup_icon(lv_obj_t *box, const vm_activity_def_t *d)
     popup_label(box, &vm_font_icons_28, d->color, icon_glyph(d->icon));
 }
 
-static void build_reminder(const vm_state_t *s)
+// Reminder text: 24 px if it fits in 2 lines, otherwise 16 px (up to 4 lines)
+static void popup_body_fitted(lv_obj_t *box, const char *txt)
+{
+    const lv_coord_t w = POPUP_SIZE - 2 * POPUP_PAD - 4;
+    lv_point_t sz;
+    lv_txt_get_size(&sz, txt, &vm_font_text_24, 0, 0, w, LV_TEXT_FLAG_NONE);
+    bool big = sz.y <= 2 * vm_font_text_24.line_height;
+    lv_obj_t *l = popup_label(box, big ? &vm_font_text_24 : &vm_font_text_16, COL_TEXT, txt);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    lv_obj_set_flex_grow(l, 1);
+    lv_obj_set_style_pad_top(l, big ? 10 : 4, 0);
+}
+
+static void build_reminder(const vm_reminder_active_t *r)
 {
     lv_obj_t *box = popup_open(COL_ALARM_BG, COL_RED, LV_FLEX_ALIGN_START);
     char buf[48];
-    snprintf(buf, sizeof(buf), LV_SYMBOL_BELL " Recordatorio %02u:%02u", s->alarm_hour, s->alarm_min);
+    snprintf(buf, sizeof(buf), LV_SYMBOL_BELL " Recordatorio %02u:%02u", r->hour, r->min);
     popup_label(box, &vm_font_text_16, COL_AMBER, buf);
-    popup_body(box, s->alarm_label, 18);
+    popup_body_fitted(box, r->text);
+    if (r->pending) {
+        snprintf(buf, sizeof(buf), r->pending == 1 ? "Hay 1 aviso más" : "Hay %u avisos más",
+                 (unsigned)r->pending);
+        popup_label(box, &vm_font_text_16, COL_AMBER, buf);
+    }
     make_button(box, "ENTENDIDO", &vm_font_text_24, COL_BTN_RED, LV_PCT(100), BTN_H_BIG, ACT_REMINDER_OK);
 }
 
@@ -380,13 +402,13 @@ static void build_confirm(const vm_activity_def_t *d, bool start)
     else       popup_yes_no(box, COL_BTN_RED, ACT_STOP_YES, ACT_STOP_NO);
 }
 
-static void popup_update(const vm_state_t *s, const vm_session_info_t *ss)
+static void popup_update(const vm_state_t *s, const vm_session_info_t *ss, const vm_reminder_active_t *rem)
 {
     if (!s->wifi_setup_active) s_ui.wifi_hidden = false;     // next setup shows again
     if (!ss->active) s_ui.confirm_stop = false;
     if (ss->active) s_ui.confirm_start = false;
 
-    popup_mode_t mode = s->alarm_triggered                         ? POPUP_REMINDER
+    popup_mode_t mode = rem->active                                ? POPUP_REMINDER
                       : (s->wifi_setup_active && !s_ui.wifi_hidden) ? POPUP_WIFI_SETUP
                       : (ss->active && ss->idle_prompt)            ? POPUP_IDLE_CHECK
                       : ss->end_notice                             ? POPUP_SESSION_ENDED
@@ -398,7 +420,7 @@ static void popup_update(const vm_state_t *s, const vm_session_info_t *ss)
     char key[sizeof(s_ui.popup_key)];
     switch (mode) {
     case POPUP_REMINDER:
-        snprintf(key, sizeof(key), "R%02u%02u%s", s->alarm_hour, s->alarm_min, s->alarm_label); break;
+        snprintf(key, sizeof(key), "R%lu|%u", (unsigned long)rem->seq, (unsigned)rem->pending); break;
     case POPUP_WIFI_SETUP:
         snprintf(key, sizeof(key), "W%s|%s", s->wifi_setup_ssid, s->wifi_setup_pass); break;
     case POPUP_IDLE_CHECK:    snprintf(key, sizeof(key), "I%08lx", (unsigned long)ss->id); break;
@@ -408,11 +430,13 @@ static void popup_update(const vm_state_t *s, const vm_session_info_t *ss)
     case POPUP_CONFIRM_START: snprintf(key, sizeof(key), "C%s", s_ui.confirm_def.id); break;
     default:                  key[0] = '\0'; break;
     }
+    s_ui.reminder_seq = rem->active ? rem->seq : 0;
+    s_ui.reminder_fired_ms = rem->fired_ms;
     if (mode == s_ui.popup_mode && strcmp(key, s_ui.popup_key) == 0) return;
 
     popup_close();
     switch (mode) {
-    case POPUP_REMINDER:      build_reminder(s); break;
+    case POPUP_REMINDER:      build_reminder(rem); break;
     case POPUP_WIFI_SETUP:    build_wifi_setup(s); break;
     case POPUP_IDLE_CHECK:    build_idle_check(ss); break;
     case POPUP_SESSION_ENDED: build_session_ended(ss); break;
@@ -431,7 +455,7 @@ static void action_event_cb(lv_event_t *e)
     int64_t now = s_ui.last_now_ms;
 
     switch ((ui_action_t)(intptr_t)lv_event_get_user_data(e)) {
-    case ACT_REMINDER_OK:   if (s_on_dismiss) s_on_dismiss(); break;
+    case ACT_REMINDER_OK:   reminders_ack(s_ui.reminder_seq, now); break;
     case ACT_WIFI_HIDE:     s_ui.wifi_hidden = true; break;
     case ACT_START_YES:
         s_ui.confirm_start = false;
@@ -818,10 +842,9 @@ static void refresh_card(const vm_activity_summary_t *a, const vm_session_info_t
 // ============================================================================
 // PUBLIC
 // ============================================================================
-void vm_ui_create(lv_disp_t *disp, vm_ui_dismiss_cb_t on_dismiss)
+void vm_ui_create(lv_disp_t *disp)
 {
     memset(&s_ui, 0, sizeof(s_ui));
-    s_on_dismiss = on_dismiss;
 
     lv_obj_t *scr = lv_disp_get_scr_act(disp);
     lv_obj_set_style_bg_color(scr, lv_color_hex(COL_BG), 0);
@@ -858,13 +881,15 @@ static void refresh_all(const vm_state_t *s, const vm_activity_summary_t *act, i
 {
     vm_session_info_t ss;
     activity_session_get(&ss, now_ms);
+    vm_reminder_active_t rem;
+    reminders_get_active(&rem);
 
     refresh_top_bar(s);
     refresh_clock(s);
     refresh_card(act, &ss, now_ms);
     refresh_activity_page(&ss, act, now_ms);
     update_dots();
-    popup_update(s, &ss);
+    popup_update(s, &ss, &rem);
 }
 
 void vm_ui_refresh(const vm_state_t *s, const vm_activity_summary_t *act, int64_t now_ms)
@@ -884,9 +909,18 @@ static void ui_redraw(void)
 
 bool vm_ui_keep_awake(void)
 {
-    return s_ui.popup && (s_ui.popup_mode == POPUP_REMINDER ||
-                          s_ui.popup_mode == POPUP_WIFI_SETUP ||
-                          s_ui.popup_mode == POPUP_IDLE_CHECK);
+    if (!s_ui.popup) return false;
+    switch (s_ui.popup_mode) {
+    case POPUP_REMINDER:
+        // On for the first minutes (while it vibrates); after that the normal
+        // timeout applies and the reminder is still there on the next wake-up
+        return s_ui.last_now_ms - s_ui.reminder_fired_ms < VM_REMINDER_AWAKE_MS;
+    case POPUP_WIFI_SETUP:
+    case POPUP_IDLE_CHECK:
+        return true;
+    default:
+        return false;
+    }
 }
 
 void vm_ui_go_home(void)

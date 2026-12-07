@@ -17,17 +17,15 @@
 // All functions must be called with the LVGL lock held.
 // ============================================================================
 
-// Called when the user taps the reminder pop-up's button
-typedef void (*vm_ui_dismiss_cb_t)(void);
-
-void vm_ui_create(lv_disp_t *disp, vm_ui_dismiss_cb_t on_dismiss);
+void vm_ui_create(lv_disp_t *disp);
 
 // Updates the UI from a state snapshot. now_ms = esp_timer ms. Reads the
-// activity catalog and session itself. Only changed objects are touched.
+// activity catalog, the session and the reminders itself. Only changed
+// objects are touched.
 void vm_ui_refresh(const vm_state_t *s, const vm_activity_summary_t *act, int64_t now_ms);
 
-// True while a pop-up that must keep the screen on is shown (reminder, WiFi
-// setup, "¿Sigues...?"). Notices and confirmations follow the normal timeout.
+// True while a pop-up that must keep the screen on is shown (a new reminder,
+// WiFi setup, "¿Sigues...?"). Notices and confirmations follow the normal timeout.
 bool vm_ui_keep_awake(void);
 
 // Back to the face page, closing any open confirmation (call on screen sleep)

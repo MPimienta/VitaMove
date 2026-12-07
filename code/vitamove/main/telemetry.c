@@ -1,6 +1,7 @@
 #include "telemetry.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
 #include <string.h>
@@ -19,6 +20,8 @@
 #include "app_state.h"
 #include "activity.h"
 #include "activity_session.h"
+#include "activity_catalog.h"
+#include "reminders.h"
 
 static const char *TAG = "VitaMove_Telemetry";
 
@@ -26,6 +29,18 @@ static const char *TAG = "VitaMove_Telemetry";
 #define BACKLOG_MSG_GAP_MS      1000         // pause between backlog messages
 #define MIN_VALID_EPOCH_S       1704067200   // 2024-01-01: older = clock not set
 #define SESSION_EVENTS_MAX      8            // per MQTT message
+#define REMINDER_EVENTS_MAX     8            // per MQTT message
+
+// ThingsBoard shared attributes: settings the caregiver edits on the device
+// (Device > Attributes > Shared attributes). The watch subscribes to changes
+// and asks for the current values every time it connects.
+#define ATTR_TOPIC              "v1/devices/me/attributes"
+#define ATTR_RESPONSE_TOPIC     "v1/devices/me/attributes/response/+"
+#define ATTR_REQUEST_TOPIC      "v1/devices/me/attributes/request/1"
+#define ATTR_REQUEST_JSON       "{\"sharedKeys\":\"reminders,activities\"}"
+#define ATTR_KEY_REMINDERS      "reminders"
+#define ATTR_KEY_ACTIVITIES     "activities"
+#define MQTT_IN_BUFFER_SIZE     6144         // largest settings message accepted
 
 // ============================================================================
 // TELEMETRY (Task 4): MQTT to ThingsBoard
@@ -46,10 +61,118 @@ static const char *TAG = "VitaMove_Telemetry";
 //    "activity_end_reason" (user/max_time/no_response/reboot),
 //    "activity_goal_reached"}
 // Windows measured during a session also carry "activity_session".
+//
+// Reminders (reminders.c) send an event when one appears, when the user taps
+// "ENTENDIDO" and if nobody taps it within 30 min:
+//   {"reminder_event":"fired"|"acknowledged"|"missed", "reminder_id",
+//    "reminder_text", "reminder_time" ("HH:MM"), "reminder_dynamic",
+//    and for acknowledged/missed "reminder_delay_s"}
+//
+// Incoming: shared attributes "reminders" and "activities" (JSON arrays, see
+// reminders.h and activity_catalog.h). Deleting the attribute in ThingsBoard
+// removes all reminders / restores the built-in activity list.
 // ============================================================================
 static esp_mqtt_client_handle_t s_mqtt = NULL;
 static vm_activity_window_t s_batch[TELEMETRY_BATCH_MAX];
 static vm_session_event_t s_events[SESSION_EVENTS_MAX];
+static vm_reminder_event_t s_rem_events[REMINDER_EVENTS_MAX];
+
+// ----------------------------------------------------------------------------
+// Incoming settings (shared attributes). Runs in the MQTT client task.
+// ----------------------------------------------------------------------------
+
+// Value may arrive as a JSON array (attribute of type JSON) or as a string
+// holding the JSON (attribute of type string): accept both.
+static void apply_setting(const char *key, const cJSON *value)
+{
+    char *json = NULL;
+    const char *txt = NULL;
+    if (cJSON_IsString(value)) {
+        txt = value->valuestring;
+    } else if (cJSON_IsArray(value)) {
+        json = cJSON_PrintUnformatted(value);
+        txt = json;
+    }
+    if (!txt) {
+        ESP_LOGW(TAG, "Atributo '%s' ignorado: se esperaba una lista JSON.", key);
+        return;
+    }
+    int n = (strcmp(key, ATTR_KEY_REMINDERS) == 0) ? reminders_set_json(txt)
+                                                   : activity_catalog_set_json(txt);
+    if (n < 0) ESP_LOGW(TAG, "Atributo '%s' con formato no válido.", key);
+    else       ESP_LOGI(TAG, "Atributo '%s' aplicado: %d elementos válidos.", key, n);
+    free(json);
+}
+
+// Attribute update: {"reminders":[...]} / {"deleted":["reminders"]}
+// Request response: {"shared":{"reminders":[...],"activities":[...]}}
+static void handle_attributes(const char *data, int len)
+{
+    cJSON *root = cJSON_ParseWithLength(data, (size_t)len);
+    if (!cJSON_IsObject(root)) {
+        ESP_LOGW(TAG, "Mensaje de atributos no válido.");
+        cJSON_Delete(root);
+        return;
+    }
+    const cJSON *obj = cJSON_GetObjectItemCaseSensitive(root, "shared");
+    if (!cJSON_IsObject(obj)) obj = root;
+
+    static const char *const keys[] = { ATTR_KEY_REMINDERS, ATTR_KEY_ACTIVITIES };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, keys[i]);
+        if (v) apply_setting(keys[i], v);
+    }
+
+    const cJSON *deleted = cJSON_GetObjectItemCaseSensitive(root, "deleted");
+    const cJSON *d;
+    cJSON_ArrayForEach(d, deleted) {
+        if (!cJSON_IsString(d)) continue;
+        if (strcmp(d->valuestring, ATTR_KEY_REMINDERS) == 0) {
+            reminders_set_json("[]");
+            ESP_LOGI(TAG, "Recordatorios borrados desde la plataforma.");
+        } else if (strcmp(d->valuestring, ATTR_KEY_ACTIVITIES) == 0) {
+            activity_catalog_reset_defaults();
+            ESP_LOGI(TAG, "Lista de actividades restaurada por defecto.");
+        }
+    }
+    cJSON_Delete(root);
+}
+
+// MQTT_EVENT_DATA may come in pieces for long messages: put them together
+static void on_mqtt_data(esp_mqtt_event_handle_t ev)
+{
+    static char  *buf = NULL;
+    static int    total = 0;
+    static bool   is_attr = false;
+
+    if (ev->current_data_offset == 0) {
+        free(buf);
+        buf = NULL;
+        total = ev->total_data_len;
+        is_attr = ev->topic_len > 0 &&
+                  (strncmp(ev->topic, ATTR_TOPIC, ev->topic_len) == 0 ||
+                   strncmp(ev->topic, "v1/devices/me/attributes/response/",
+                           strlen("v1/devices/me/attributes/response/")) == 0);
+        if (!is_attr) return;
+        if (total <= 0 || total > MQTT_IN_BUFFER_SIZE) {
+            ESP_LOGW(TAG, "Mensaje de atributos demasiado grande (%d bytes).", total);
+            is_attr = false;
+            return;
+        }
+        buf = malloc((size_t)total + 1);
+        if (!buf) { is_attr = false; return; }
+    }
+    if (!is_attr || !buf) return;
+    if (ev->current_data_offset + ev->data_len > total) return;
+    memcpy(buf + ev->current_data_offset, ev->data, (size_t)ev->data_len);
+    if (ev->current_data_offset + ev->data_len == total) {
+        buf[total] = '\0';
+        handle_attributes(buf, total);
+        free(buf);
+        buf = NULL;
+        is_attr = false;
+    }
+}
 
 static void mqtt_event_handler(void *args, esp_event_base_t base, int32_t event_id, void *event_data)
 {
@@ -57,6 +180,13 @@ static void mqtt_event_handler(void *args, esp_event_base_t base, int32_t event_
     case MQTT_EVENT_CONNECTED:
         ESP_LOGI(TAG, "MQTT conectado a ThingsBoard.");
         xEventGroupSetBits(g_events, MQTT_CONNECTED_BIT);
+        // Settings from the caregiver: changes from now on + current values
+        esp_mqtt_client_subscribe(s_mqtt, ATTR_TOPIC, 1);
+        esp_mqtt_client_subscribe(s_mqtt, ATTR_RESPONSE_TOPIC, 1);
+        esp_mqtt_client_publish(s_mqtt, ATTR_REQUEST_TOPIC, ATTR_REQUEST_JSON, 0, 1, 0);
+        break;
+    case MQTT_EVENT_DATA:
+        on_mqtt_data((esp_mqtt_event_handle_t)event_data);
         break;
     case MQTT_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "MQTT desconectado.");
@@ -77,6 +207,8 @@ static esp_err_t mqtt_start(void)
         .broker.address.port = THINGSBOARD_PORT,
         .credentials.username = ACCESS_TOKEN,
         .buffer.out_size = MQTT_OUT_BUFFER_SIZE,   // batches are bigger than the 1 KB default
+        .buffer.size = MQTT_IN_BUFFER_SIZE,        // settings lists in one piece
+        .task.stack_size = 8192,                   // parses settings and writes NVS
     };
     s_mqtt = esp_mqtt_client_init(&cfg);
     if (!s_mqtt) return ESP_FAIL;
@@ -239,6 +371,38 @@ static bool publish_json(const char *json)
     return true;
 }
 
+static void add_reminder_values(cJSON *v, const vm_reminder_event_t *e)
+{
+    char hhmm[8];
+    snprintf(hhmm, sizeof(hhmm), "%02u:%02u", e->hour, e->min);
+    cJSON_AddStringToObject(v, "reminder_event", reminders_event_name(e->type));
+    cJSON_AddStringToObject(v, "reminder_id", e->id);
+    cJSON_AddStringToObject(v, "reminder_text", e->text);
+    cJSON_AddStringToObject(v, "reminder_time", hhmm);
+    cJSON_AddBoolToObject(v, "reminder_dynamic", e->dynamic);
+    if (e->type != VM_REM_EVT_FIRED) cJSON_AddNumberToObject(v, "reminder_delay_s", e->delay_s);
+}
+
+// Reminder events; they stay queued if publishing fails
+static void send_reminder_events(int64_t epoch_now)
+{
+    size_t n = reminders_peek_events(s_rem_events, REMINDER_EVENTS_MAX);
+    if (n == 0) return;
+    int64_t uptime_now = esp_timer_get_time() / 1000;
+    cJSON *arr = cJSON_CreateArray();
+    if (!arr) return;
+    for (size_t i = 0; i < n; i++) {
+        cJSON *vals = add_point(arr, epoch_now - (uptime_now - s_rem_events[i].t_ms));
+        if (!vals) { cJSON_Delete(arr); return; }
+        add_reminder_values(vals, &s_rem_events[i]);
+    }
+    char *json = cJSON_PrintUnformatted(arr);
+    cJSON_Delete(arr);
+    if (!json) return;
+    if (publish_json(json)) reminders_commit_events(s_rem_events[n - 1].seq);
+    free(json);
+}
+
 // Session start/stop events; they stay queued if publishing fails
 static void send_session_events(int64_t epoch_now)
 {
@@ -268,6 +432,7 @@ static void send_cycle(void)
     }
 
     send_session_events(epoch_now);
+    send_reminder_events(epoch_now);
 
     for (int msg = 0; msg < TELEMETRY_MAX_MSGS_PER_CYCLE; msg++) {
         if (msg > 0) {
