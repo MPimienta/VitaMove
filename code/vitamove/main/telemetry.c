@@ -18,12 +18,14 @@
 #include "app_config.h"
 #include "app_state.h"
 #include "activity.h"
+#include "activity_session.h"
 
 static const char *TAG = "VitaMove_Telemetry";
 
 #define MQTT_START_RETRY_MS     30000
 #define BACKLOG_MSG_GAP_MS      1000         // pause between backlog messages
 #define MIN_VALID_EPOCH_S       1704067200   // 2024-01-01: older = clock not set
+#define SESSION_EVENTS_MAX      8            // per MQTT message
 
 // ============================================================================
 // TELEMETRY (Task 4): MQTT to ThingsBoard
@@ -36,9 +38,18 @@ static const char *TAG = "VitaMove_Telemetry";
 // one point every ACTIVITY_WINDOW_MS even though data arrives every 30 s.
 // Without connection the windows stay in RAM (activity.c) and go out later,
 // with their original time, up to TELEMETRY_MAX_MSGS_PER_CYCLE per cycle.
+//
+// Activity sessions started on the watch (activity_session.c) are sent as
+// events with their own time, before the windows:
+//   {"activity_event":"start"|"stop", "activity_id", "activity_name",
+//    "activity_session", and on stop "activity_duration_s",
+//    "activity_end_reason" (user/max_time/no_response/reboot),
+//    "activity_goal_reached"}
+// Windows measured during a session also carry "activity_session".
 // ============================================================================
 static esp_mqtt_client_handle_t s_mqtt = NULL;
 static vm_activity_window_t s_batch[TELEMETRY_BATCH_MAX];
+static vm_session_event_t s_events[SESSION_EVENTS_MAX];
 
 static void mqtt_event_handler(void *args, esp_event_base_t base, int32_t event_id, void *event_data)
 {
@@ -137,6 +148,33 @@ static void add_window_values(cJSON *v, const vm_activity_window_t *w)
     cJSON_AddNumberToObject(v, "activity_level", w->level);
     cJSON_AddNumberToObject(v, "accel_mag_sd_g", rnd(w->mag_sd_g, 1000));   // 0.001 g
     cJSON_AddNumberToObject(v, "accel_mag_max_g", rnd(w->mag_max_g, 1000));
+    if (w->session_id) cJSON_AddNumberToObject(v, "activity_session", w->session_id);
+}
+
+static void add_event_values(cJSON *v, const vm_session_event_t *e)
+{
+    bool stop = (e->type == VM_SESSION_EVT_STOP);
+    cJSON_AddStringToObject(v, "activity_event", stop ? "stop" : "start");
+    cJSON_AddStringToObject(v, "activity_id", e->activity_id);
+    cJSON_AddStringToObject(v, "activity_name", e->activity_name);
+    cJSON_AddNumberToObject(v, "activity_session", e->session_id);
+    if (stop) {
+        cJSON_AddNumberToObject(v, "activity_duration_s", e->duration_s);
+        cJSON_AddStringToObject(v, "activity_end_reason", activity_session_reason_name(e->reason));
+        cJSON_AddBoolToObject(v, "activity_goal_reached", e->goal_reached);
+    }
+}
+
+// Appends {"ts":..., "values":{...}} to arr; false if out of memory
+static cJSON *add_point(cJSON *arr, int64_t ts)
+{
+    cJSON *item = cJSON_CreateObject();
+    cJSON *vals = cJSON_CreateObject();
+    if (!item || !vals) { cJSON_Delete(item); cJSON_Delete(vals); return NULL; }
+    cJSON_AddNumberToObject(item, "ts", (double)ts);
+    cJSON_AddItemToObject(item, "values", vals);
+    cJSON_AddItemToArray(arr, item);
+    return vals;
 }
 
 // Batch of activity windows (+ status if requested), with timestamps.
@@ -150,23 +188,29 @@ static char *build_batch_json(const vm_activity_window_t *w, size_t n,
     if (!arr) return NULL;
 
     for (size_t i = 0; i < n; i++) {
-        cJSON *item = cJSON_CreateObject();
-        cJSON *vals = cJSON_CreateObject();
-        if (!item || !vals) { cJSON_Delete(item); cJSON_Delete(vals); cJSON_Delete(arr); return NULL; }
-        int64_t ts = epoch_now - (uptime_now - w[i].t_start_ms);
-        cJSON_AddNumberToObject(item, "ts", (double)ts);
+        cJSON *vals = add_point(arr, epoch_now - (uptime_now - w[i].t_start_ms));
+        if (!vals) { cJSON_Delete(arr); return NULL; }
         add_window_values(vals, &w[i]);
-        cJSON_AddItemToObject(item, "values", vals);
-        cJSON_AddItemToArray(arr, item);
     }
     if (with_status) {
-        cJSON *item = cJSON_CreateObject();
-        cJSON *vals = cJSON_CreateObject();
-        if (!item || !vals) { cJSON_Delete(item); cJSON_Delete(vals); cJSON_Delete(arr); return NULL; }
-        cJSON_AddNumberToObject(item, "ts", (double)epoch_now);
+        cJSON *vals = add_point(arr, epoch_now);
+        if (!vals) { cJSON_Delete(arr); return NULL; }
         add_status_values(vals);
-        cJSON_AddItemToObject(item, "values", vals);
-        cJSON_AddItemToArray(arr, item);
+    }
+    char *out = cJSON_PrintUnformatted(arr);
+    cJSON_Delete(arr);
+    return out;
+}
+
+static char *build_events_json(const vm_session_event_t *e, size_t n,
+                               int64_t epoch_now, int64_t uptime_now)
+{
+    cJSON *arr = cJSON_CreateArray();
+    if (!arr) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        cJSON *vals = add_point(arr, epoch_now - (uptime_now - e[i].t_ms));
+        if (!vals) { cJSON_Delete(arr); return NULL; }
+        add_event_values(vals, &e[i]);
     }
     char *out = cJSON_PrintUnformatted(arr);
     cJSON_Delete(arr);
@@ -195,7 +239,21 @@ static bool publish_json(const char *json)
     return true;
 }
 
-// One cycle with connection: status + pending windows.
+// Session start/stop events; they stay queued if publishing fails
+static void send_session_events(int64_t epoch_now)
+{
+    size_t n = activity_session_peek_events(s_events, SESSION_EVENTS_MAX);
+    if (n == 0) return;
+    char *json = build_events_json(s_events, n, epoch_now, esp_timer_get_time() / 1000);
+    if (!json) {
+        ESP_LOGE(TAG, "Sin memoria para los eventos de actividad.");
+        return;
+    }
+    if (publish_json(json)) activity_session_commit_events(s_events[n - 1].seq);
+    free(json);
+}
+
+// One cycle with connection: session events, status + pending windows.
 static void send_cycle(void)
 {
     int64_t epoch_now;
@@ -208,6 +266,8 @@ static void send_cycle(void)
                  (unsigned)activity_pending());
         return;
     }
+
+    send_session_events(epoch_now);
 
     for (int msg = 0; msg < TELEMETRY_MAX_MSGS_PER_CYCLE; msg++) {
         if (msg > 0) {
@@ -271,8 +331,8 @@ void task_telemetry(void *pvParameters)
         if (online) {
             send_cycle();
         } else if (was_online) {
-            // Logged once per outage. Activity is kept in RAM (about 1 h);
-            // the status snapshot is not, the next one replaces it.
+            // Logged once per outage. Activity and session events are kept in
+            // RAM; the status snapshot is not, the next one replaces it.
             ESP_LOGW(TAG, "Sin conexión: la actividad se guarda en RAM hasta reconectar.");
         }
         was_online = online;

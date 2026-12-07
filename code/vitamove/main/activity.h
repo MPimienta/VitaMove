@@ -25,6 +25,7 @@ typedef struct {
     float    mag_max_g;     // highest magnitude, g (impacts)
     float    enmo_mg;       // mean of max(0, |a| - 1 g), milli-g (activity)
     uint8_t  level;         // 0 sedentary, 1 light, 2 moderate, 3 vigorous
+    uint32_t session_id;    // activity session running when it ended, 0 = none
 } vm_activity_window_t;
 
 // Daily summary for the screen

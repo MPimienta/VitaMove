@@ -1,5 +1,7 @@
 #include "display_ui.h"
 #include "vm_fonts.h"
+#include "activity_catalog.h"
+#include "activity_session.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -11,7 +13,7 @@
 #define COL_CARD_BG         0x161B22
 #define COL_CARD_BORDER     0x30363D
 #define COL_TEXT            0xF0F6FC
-#define COL_TEXT_SOFT       0xC9D1D9    // date: brighter than the old grey, for contrast
+#define COL_TEXT_SOFT       0xC9D1D9
 #define COL_MUTED           0x8B949E
 #define COL_BLUE            0x58A6FF
 #define COL_GREEN           0x3FB950
@@ -19,50 +21,48 @@
 #define COL_AMBER           0xFFA657
 #define COL_ALARM_BG        0x3D1E20
 #define COL_SETUP_BG        0x2D2410
-#define COL_BUTTON          0xDA3633
+#define COL_INFO_BG         0x161B22
+#define COL_BTN_RED         0xDA3633
+#define COL_BTN_GREEN       0x238636
+#define COL_BTN_GREY        0x30363D
 
-#define CLOCK_Y             34      // top of the clock digits (font is "tight")
+#define CLOCK_Y             34
 #define DATE_Y              98
 #define CARD_W              220
-#define CARD_H              92
-#define CARD_PAD            10
+#define CARD_H              86
 #define BAR_SEGMENTS        4
 #define BAR_SEG_W           45
 #define BAR_SEG_GAP         6
 #define BAR_SEG_H           10
 
-// Pop-up: 220x220 = 84 % of the screen area
-#define POPUP_SIZE          220
+#define POPUP_SIZE          220     // 84 % of the screen area
 #define POPUP_PAD           10
-#define POPUP_BUTTON_H      64      // ~7.5 mm on this panel: easy to hit
+#define BTN_H_BIG           64      // ~7.5 mm: easy to hit
+#define BTN_H_PAIR          60
+#define BTN_H_SMALL         40
 
-// Activity data older than this is shown as "no data" (sensor/task stopped)
+#define ROW_H               56      // activity list rows
+#define LIST_W              228
 #define ACT_STALE_MS        30000
 
 #define WIFI_SETUP_URL_TEXT "192.168.4.1"     // same as WIFI_PORTAL_IP_STR
 
-typedef enum { POPUP_NONE = 0, POPUP_REMINDER, POPUP_WIFI_SETUP } popup_mode_t;
-
-typedef struct {
-    lv_obj_t *lbl_wifi;
-    lv_obj_t *lbl_gps;
-    lv_obj_t *lbl_bat;
-    lv_obj_t *lbl_debug;            // VM_POWER_DEBUG_SCREEN only
-    lv_obj_t *lbl_time;
-    lv_obj_t *lbl_date;
-    lv_obj_t *card;
-    lv_obj_t *lbl_act_title;
-    lv_obj_t *lbl_act_value;
-    lv_obj_t *bar[BAR_SEGMENTS];
-    lv_obj_t *lbl_act_now;
-
-    lv_obj_t     *popup;            // overlay on lv_layer_top(), NULL = none
-    popup_mode_t  popup_mode;
-    char          popup_key[96];    // content shown, to rebuild only on changes
-} vm_ui_t;
-
-static vm_ui_t s_ui;
-static vm_ui_dismiss_cb_t s_on_dismiss;
+// Activity icons (Font Awesome glyphs in vm_font_icons_28), vm_activity_icon_t order
+static const char *const k_icon_glyph[VM_ICON_COUNT] = {
+    "\xEF\x95\x94",  // walk     U+F554
+    "\xEF\x9C\x8C",  // run      U+F70C
+    "\xEF\x88\x86",  // bike     U+F206
+    "\xEF\x97\x84",  // swim     U+F5C4
+    "\xEF\x91\x8B",  // gym      U+F44B
+    "\xEF\x86\xAE",  // stretch  U+F1AE
+    "\xEF\x9B\xAC",  // hike     U+F6EC
+    "\xEF\x93\x98",  // garden   U+F4D8
+    "\xEF\x88\x9E",  // heart    U+F21E
+    "\xEF\x96\xBB",  // relax    U+F5BB
+    "\xEF\x9B\x80",  // chair    U+F6C0
+    "\xEF\x80\x81",  // dance    U+F001
+    "\xEF\x80\x85",  // other    U+F005
+};
 
 static const char *const DIAS[]  = { "Domingo", "Lunes", "Martes", "Miércoles",
                                      "Jueves", "Viernes", "Sábado" };
@@ -71,9 +71,69 @@ static const char *const MESES[] = { "ene", "feb", "mar", "abr", "may", "jun",
 static const char *const NIVELES[] = { "En reposo", "Actividad ligera",
                                        "Actividad moderada", "Actividad intensa" };
 
+// Pop-ups, highest priority first
+typedef enum {
+    POPUP_NONE = 0,
+    POPUP_REMINDER,         // RTC reminder
+    POPUP_WIFI_SETUP,       // setup mode instructions (can be hidden)
+    POPUP_IDLE_CHECK,       // "¿Sigues...?"
+    POPUP_SESSION_ENDED,    // ended by itself (max time / no answer)
+    POPUP_GOAL,             // goal reached
+    POPUP_CONFIRM_STOP,
+    POPUP_CONFIRM_START,
+} popup_mode_t;
+
+// Button actions (passed as event user_data)
+typedef enum {
+    ACT_REMINDER_OK = 1, ACT_WIFI_HIDE, ACT_START_YES, ACT_START_NO,
+    ACT_STOP_YES, ACT_STOP_NO, ACT_IDLE_CONTINUE, ACT_IDLE_STOP, ACT_GOAL_OK, ACT_ENDED_OK,
+} ui_action_t;
+
+typedef struct {
+    // Pages
+    lv_obj_t *tv, *tile_face, *tile_act;
+    lv_obj_t *dot[2];
+
+    // Face
+    lv_obj_t *lbl_wifi, *lbl_gps, *lbl_bat, *lbl_debug;
+    lv_obj_t *lbl_time, *lbl_date;
+    lv_obj_t *card, *lbl_act_title, *lbl_act_value, *bar[BAR_SEGMENTS], *lbl_act_now;
+
+    // Activity page: picker
+    lv_obj_t *pick, *list;
+    uint32_t  list_version;
+    vm_activity_def_t defs[VM_ACTIVITY_MAX];
+    size_t    n_defs;
+
+    // Activity page: running activity
+    lv_obj_t *run, *run_icon, *run_name, *run_min, *run_min_unit, *run_goal_bar, *run_goal_txt;
+
+    // Pop-up
+    lv_obj_t     *popup;            // overlay on lv_layer_top(), NULL = none
+    popup_mode_t  popup_mode;
+    char          popup_key[96];
+
+    // UI-only state
+    bool              confirm_start;
+    vm_activity_def_t confirm_def;  // copy: the list may change meanwhile
+    bool              confirm_stop;
+    bool              wifi_hidden;  // setup pop-up hidden until setup ends
+
+    // Last inputs, to redraw at once after a tap
+    vm_state_t            last_state;
+    vm_activity_summary_t last_act;
+    int64_t               last_now_ms;
+    bool                  have_last;
+} vm_ui_t;
+
+static vm_ui_t s_ui;
+static vm_ui_dismiss_cb_t s_on_dismiss;
+
+static void ui_redraw(void);
+
 // ----------------------------------------------------------------------------
-// Update helpers: LVGL redraws (and sends over SPI) on every setter call, even
-// with an identical value, so only touch what really changes.
+// Helpers: LVGL redraws (and sends over SPI) on every setter call, even with an
+// identical value, so only touch what really changes.
 // ----------------------------------------------------------------------------
 static bool set_text(lv_obj_t *obj, const char *txt)
 {
@@ -99,6 +159,21 @@ static void set_bg_color(lv_obj_t *obj, uint32_t hex)
     }
 }
 
+static void set_border_color(lv_obj_t *obj, uint32_t hex)
+{
+    lv_color_t c = lv_color_hex(hex);
+    if (lv_color_to32(lv_obj_get_style_border_color(obj, LV_PART_MAIN)) != lv_color_to32(c)) {
+        lv_obj_set_style_border_color(obj, c, 0);
+    }
+}
+
+static void set_hidden(lv_obj_t *obj, bool hidden)
+{
+    if (lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN) == hidden) return;
+    if (hidden) lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    else        lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
+}
+
 static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t color, const char *txt)
 {
     lv_obj_t *l = lv_label_create(parent);
@@ -108,13 +183,62 @@ static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t co
     return l;
 }
 
+// Name label that always fits its box: 24 px on one line if it fits, otherwise
+// 16 px on up to two lines (with "..." if still too long).
+static void set_fitted_name(lv_obj_t *l, const char *txt, lv_coord_t width)
+{
+    lv_point_t sz;
+    lv_txt_get_size(&sz, txt, &vm_font_text_24, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    bool big = sz.x <= width;
+    const lv_font_t *f = big ? &vm_font_text_24 : &vm_font_text_16;
+    int lines = 1;
+    if (!big) {
+        lv_txt_get_size(&sz, txt, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        lines = sz.x <= width ? 1 : 2;
+    }
+    if (lv_obj_get_style_text_font(l, LV_PART_MAIN) != f) lv_obj_set_style_text_font(l, f, 0);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(l, width, lines * f->line_height);
+    set_text(l, txt);
+}
+
+static const char *icon_glyph(uint8_t icon)
+{
+    return k_icon_glyph[icon < VM_ICON_COUNT ? icon : VM_ICON_OTHER];
+}
+
+static void action_event_cb(lv_event_t *e);
+
+static lv_obj_t *make_button(lv_obj_t *parent, const char *txt, const lv_font_t *font,
+                             uint32_t color, lv_coord_t w, lv_coord_t h, ui_action_t action)
+{
+    lv_obj_t *btn = lv_btn_create(parent);
+    lv_obj_set_size(btn, w, h);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(color), 0);
+    lv_obj_set_style_radius(btn, 10, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_add_event_cb(btn, action_event_cb, LV_EVENT_CLICKED, (void *)(intptr_t)action);
+    lv_obj_t *lbl = make_label(btn, font, 0xFFFFFF, txt);
+    lv_obj_center(lbl);
+    return btn;
+}
+
+static void fmt_duration(char *buf, size_t len, uint32_t seconds)
+{
+    unsigned min = seconds / 60;
+    if (min < 60) snprintf(buf, len, "%u min", min);
+    else          snprintf(buf, len, "%uh %02um", min / 60, min % 60);
+}
+
 // ============================================================================
-// POP-UP (reminder / WiFi setup): dimmed overlay + centred box
+// POP-UP: dimmed overlay + centred box. Built from parts; rebuilt only when
+// its content changes. Deleted asynchronously: it may be closed from one of
+// its own buttons.
 // ============================================================================
 static void popup_close(void)
 {
     if (s_ui.popup) {
-        lv_obj_del(s_ui.popup);
+        lv_obj_del_async(s_ui.popup);
         s_ui.popup = NULL;
     }
     s_ui.popup_mode = POPUP_NONE;
@@ -128,7 +252,7 @@ static lv_obj_t *popup_open(uint32_t bg, uint32_t border, lv_flex_align_t main_p
     lv_obj_set_size(ov, LV_PCT(100), LV_PCT(100));
     lv_obj_set_style_bg_color(ov, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(ov, LV_OPA_60, 0);
-    lv_obj_add_flag(ov, LV_OBJ_FLAG_CLICKABLE);         // taps don't reach the face
+    lv_obj_add_flag(ov, LV_OBJ_FLAG_CLICKABLE);         // taps don't reach the page
     lv_obj_clear_flag(ov, LV_OBJ_FLAG_SCROLLABLE);
     s_ui.popup = ov;
 
@@ -148,7 +272,6 @@ static lv_obj_t *popup_open(uint32_t bg, uint32_t border, lv_flex_align_t main_p
     return box;
 }
 
-// Full-width, centred, wrapping label inside the pop-up box
 static lv_obj_t *popup_label(lv_obj_t *box, const lv_font_t *font, uint32_t color, const char *txt)
 {
     lv_obj_t *l = make_label(box, font, color, txt);
@@ -158,132 +281,419 @@ static lv_obj_t *popup_label(lv_obj_t *box, const lv_font_t *font, uint32_t colo
     return l;
 }
 
-static void dismiss_event_cb(lv_event_t *e)
+// Body that takes the free space, text in its upper-middle
+static lv_obj_t *popup_body(lv_obj_t *box, const char *txt, lv_coord_t pad_top)
 {
-    if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
-    if (s_ui.popup) lv_obj_add_flag(s_ui.popup, LV_OBJ_FLAG_HIDDEN);  // instant feedback
-    if (s_on_dismiss) s_on_dismiss();
-    // The pop-up is deleted by the next refresh, once the state says so
-    // (never delete the object whose event is running).
+    lv_obj_t *l = popup_label(box, &vm_font_text_24, COL_TEXT, txt);
+    lv_obj_set_flex_grow(l, 1);
+    lv_obj_set_style_pad_top(l, pad_top, 0);
+    return l;
 }
 
-static void popup_build_reminder(const vm_state_t *s)
+// "Sí" (left, coloured) / "No" (right, grey) side by side
+static void popup_yes_no(lv_obj_t *box, uint32_t yes_color, ui_action_t yes, ui_action_t no)
 {
-    lv_obj_t *box = popup_open(COL_ALARM_BG, COL_RED, LV_FLEX_ALIGN_SPACE_BETWEEN);
+    lv_obj_t *row = lv_obj_create(box);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, LV_PCT(100), BTN_H_PAIR);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    make_button(row, "Sí", &vm_font_text_24, yes_color, 92, BTN_H_PAIR, yes);
+    make_button(row, "No", &vm_font_text_24, COL_BTN_GREY, 92, BTN_H_PAIR, no);
+}
+
+static void popup_icon(lv_obj_t *box, const vm_activity_def_t *d)
+{
+    popup_label(box, &vm_font_icons_28, d->color, icon_glyph(d->icon));
+}
+
+static void build_reminder(const vm_state_t *s)
+{
+    lv_obj_t *box = popup_open(COL_ALARM_BG, COL_RED, LV_FLEX_ALIGN_START);
     char buf[48];
-
-    snprintf(buf, sizeof(buf), LV_SYMBOL_BELL " Recordatorio %02u:%02u",
-             s->alarm_hour, s->alarm_min);
+    snprintf(buf, sizeof(buf), LV_SYMBOL_BELL " Recordatorio %02u:%02u", s->alarm_hour, s->alarm_min);
     popup_label(box, &vm_font_text_16, COL_AMBER, buf);
-
-    lv_obj_t *body = popup_label(box, &vm_font_text_24, COL_TEXT, s->alarm_label);
-    lv_obj_set_flex_grow(body, 1);              // takes the free space...
-    lv_obj_set_style_pad_top(body, 18, 0);      // ...text sits in its upper-middle
-
-    lv_obj_t *btn = lv_btn_create(box);
-    lv_obj_set_size(btn, LV_PCT(100), POPUP_BUTTON_H);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(COL_BUTTON), 0);
-    lv_obj_set_style_radius(btn, 10, 0);
-    lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_add_event_cb(btn, dismiss_event_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *lbl = make_label(btn, &vm_font_text_24, 0xFFFFFF, "ENTENDIDO");
-    lv_obj_center(lbl);
+    popup_body(box, s->alarm_label, 18);
+    make_button(box, "ENTENDIDO", &vm_font_text_24, COL_BTN_RED, LV_PCT(100), BTN_H_BIG, ACT_REMINDER_OK);
 }
 
-static void popup_build_wifi_setup(const vm_state_t *s)
+static void build_wifi_setup(const vm_state_t *s)
 {
     lv_obj_t *box = popup_open(COL_SETUP_BG, COL_AMBER, LV_FLEX_ALIGN_SPACE_EVENLY);
-
-    popup_label(box, &vm_font_text_16, COL_AMBER, LV_SYMBOL_WIFI " Configurar WiFi");
-    popup_label(box, &vm_font_text_16, COL_TEXT_SOFT, "Conecta el móvil a:");
+    popup_label(box, &vm_font_text_16, COL_AMBER, LV_SYMBOL_WIFI " Conecta el móvil a:");
     popup_label(box, &vm_font_text_24, COL_TEXT, s->wifi_setup_ssid);
     popup_label(box, &vm_font_text_16, COL_TEXT_SOFT, "Contraseña:");
     popup_label(box, &vm_font_text_24, COL_TEXT, s->wifi_setup_pass);
     popup_label(box, &vm_font_text_16, COL_AMBER, "Luego abre " WIFI_SETUP_URL_TEXT);
-    // No button: it closes by itself when setup ends
+    // Hiding is needed: away from known WiFi (e.g. on a walk) setup mode can
+    // stay open for a long time and would cover the watch
+    make_button(box, "Ocultar", &vm_font_text_16, COL_BTN_GREY, 120, BTN_H_SMALL, ACT_WIFI_HIDE);
 }
 
-// Priority: reminder > WiFi setup. Rebuilt only when the content changes.
-static void popup_update(const vm_state_t *s)
+static void build_idle_check(const vm_session_info_t *ss)
 {
-    popup_mode_t mode = s->alarm_triggered   ? POPUP_REMINDER
-                      : s->wifi_setup_active ? POPUP_WIFI_SETUP
-                      : POPUP_NONE;
-    char key[sizeof(s_ui.popup_key)];
-    if (mode == POPUP_REMINDER) {
-        snprintf(key, sizeof(key), "%02u%02u%s", s->alarm_hour, s->alarm_min, s->alarm_label);
-    } else if (mode == POPUP_WIFI_SETUP) {
-        snprintf(key, sizeof(key), "%s|%s", s->wifi_setup_ssid, s->wifi_setup_pass);
-    } else {
-        key[0] = '\0';
-    }
+    lv_obj_t *box = popup_open(COL_INFO_BG, COL_AMBER, LV_FLEX_ALIGN_START);
+    popup_label(box, &vm_font_text_16, COL_AMBER, "¿Sigues con la actividad?");
+    popup_icon(box, &ss->def);
+    popup_body(box, ss->def.name, 2);
+    popup_yes_no(box, COL_BTN_GREEN, ACT_IDLE_CONTINUE, ACT_IDLE_STOP);
+}
 
+static void build_session_ended(const vm_session_info_t *ss)
+{
+    lv_obj_t *box = popup_open(COL_INFO_BG, COL_BLUE, LV_FLEX_ALIGN_START);
+    char buf[48];
+    popup_label(box, &vm_font_text_16, COL_BLUE, "Actividad terminada");
+    popup_body(box, ss->end_name, 8);
+    if (ss->end_reason == VM_SESSION_END_NO_RESPONSE) {
+        popup_label(box, &vm_font_text_16, COL_TEXT_SOFT, "Sin movimiento ni respuesta");
+    } else {
+        fmt_duration(buf, sizeof(buf), ss->end_elapsed_s);
+        char line[64];
+        snprintf(line, sizeof(line), "Tiempo máximo: %s", buf);
+        popup_label(box, &vm_font_text_16, COL_TEXT_SOFT, line);
+    }
+    make_button(box, "Vale", &vm_font_text_24, COL_BTN_GREY, LV_PCT(100), BTN_H_PAIR, ACT_ENDED_OK);
+}
+
+static void build_goal(const vm_session_info_t *ss)
+{
+    lv_obj_t *box = popup_open(COL_INFO_BG, COL_GREEN, LV_FLEX_ALIGN_START);
+    char buf[48];
+    popup_label(box, &vm_font_text_16, COL_GREEN, "¡Objetivo cumplido!");
+    popup_icon(box, &ss->def);
+    popup_body(box, ss->def.name, 2);
+    snprintf(buf, sizeof(buf), "%u min. ¡Muy bien!", (unsigned)ss->def.goal_min);
+    popup_label(box, &vm_font_text_16, COL_TEXT_SOFT, buf);
+    make_button(box, "Vale", &vm_font_text_24, COL_BTN_GREEN, LV_PCT(100), BTN_H_PAIR, ACT_GOAL_OK);
+}
+
+static void build_confirm(const vm_activity_def_t *d, bool start)
+{
+    lv_obj_t *box = popup_open(COL_INFO_BG, start ? COL_GREEN : COL_RED, LV_FLEX_ALIGN_START);
+    popup_label(box, &vm_font_text_16, start ? COL_GREEN : COL_RED,
+                start ? "¿Empezar actividad?" : "¿Terminar la actividad?");
+    popup_icon(box, d);
+    popup_body(box, d->name, 2);
+    if (start) popup_yes_no(box, COL_BTN_GREEN, ACT_START_YES, ACT_START_NO);
+    else       popup_yes_no(box, COL_BTN_RED, ACT_STOP_YES, ACT_STOP_NO);
+}
+
+static void popup_update(const vm_state_t *s, const vm_session_info_t *ss)
+{
+    if (!s->wifi_setup_active) s_ui.wifi_hidden = false;     // next setup shows again
+    if (!ss->active) s_ui.confirm_stop = false;
+    if (ss->active) s_ui.confirm_start = false;
+
+    popup_mode_t mode = s->alarm_triggered                         ? POPUP_REMINDER
+                      : (s->wifi_setup_active && !s_ui.wifi_hidden) ? POPUP_WIFI_SETUP
+                      : (ss->active && ss->idle_prompt)            ? POPUP_IDLE_CHECK
+                      : ss->end_notice                             ? POPUP_SESSION_ENDED
+                      : (ss->active && ss->goal_notice)            ? POPUP_GOAL
+                      : s_ui.confirm_stop                          ? POPUP_CONFIRM_STOP
+                      : s_ui.confirm_start                         ? POPUP_CONFIRM_START
+                      : POPUP_NONE;
+
+    char key[sizeof(s_ui.popup_key)];
+    switch (mode) {
+    case POPUP_REMINDER:
+        snprintf(key, sizeof(key), "R%02u%02u%s", s->alarm_hour, s->alarm_min, s->alarm_label); break;
+    case POPUP_WIFI_SETUP:
+        snprintf(key, sizeof(key), "W%s|%s", s->wifi_setup_ssid, s->wifi_setup_pass); break;
+    case POPUP_IDLE_CHECK:    snprintf(key, sizeof(key), "I%08lx", (unsigned long)ss->id); break;
+    case POPUP_SESSION_ENDED: snprintf(key, sizeof(key), "E%s%u", ss->end_name, (unsigned)ss->end_reason); break;
+    case POPUP_GOAL:          snprintf(key, sizeof(key), "G%08lx", (unsigned long)ss->id); break;
+    case POPUP_CONFIRM_STOP:  snprintf(key, sizeof(key), "S%08lx", (unsigned long)ss->id); break;
+    case POPUP_CONFIRM_START: snprintf(key, sizeof(key), "C%s", s_ui.confirm_def.id); break;
+    default:                  key[0] = '\0'; break;
+    }
     if (mode == s_ui.popup_mode && strcmp(key, s_ui.popup_key) == 0) return;
 
     popup_close();
-    if (mode == POPUP_REMINDER)        popup_build_reminder(s);
-    else if (mode == POPUP_WIFI_SETUP) popup_build_wifi_setup(s);
+    switch (mode) {
+    case POPUP_REMINDER:      build_reminder(s); break;
+    case POPUP_WIFI_SETUP:    build_wifi_setup(s); break;
+    case POPUP_IDLE_CHECK:    build_idle_check(ss); break;
+    case POPUP_SESSION_ENDED: build_session_ended(ss); break;
+    case POPUP_GOAL:          build_goal(ss); break;
+    case POPUP_CONFIRM_STOP:  build_confirm(&ss->def, false); break;
+    case POPUP_CONFIRM_START: build_confirm(&s_ui.confirm_def, true); break;
+    default: break;
+    }
     s_ui.popup_mode = mode;
     strlcpy(s_ui.popup_key, key, sizeof(s_ui.popup_key));
 }
 
-bool vm_ui_popup_visible(void)
+static void action_event_cb(lv_event_t *e)
 {
-    return s_ui.popup != NULL;
+    if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+    int64_t now = s_ui.last_now_ms;
+
+    switch ((ui_action_t)(intptr_t)lv_event_get_user_data(e)) {
+    case ACT_REMINDER_OK:   if (s_on_dismiss) s_on_dismiss(); break;
+    case ACT_WIFI_HIDE:     s_ui.wifi_hidden = true; break;
+    case ACT_START_YES:
+        s_ui.confirm_start = false;
+        activity_session_start(&s_ui.confirm_def, now);
+        break;
+    case ACT_START_NO:      s_ui.confirm_start = false; break;
+    case ACT_STOP_YES:
+        s_ui.confirm_stop = false;
+        activity_session_stop(VM_SESSION_END_USER, now);
+        break;
+    case ACT_STOP_NO:       s_ui.confirm_stop = false; break;
+    case ACT_IDLE_CONTINUE: activity_session_answer_idle(true, now); break;
+    case ACT_IDLE_STOP:     activity_session_answer_idle(false, now); break;
+    case ACT_GOAL_OK:       activity_session_ack_goal(); break;
+    case ACT_ENDED_OK:      activity_session_ack_end(); break;
+    }
+    if (s_ui.popup) lv_obj_add_flag(s_ui.popup, LV_OBJ_FLAG_HIDDEN);  // instant feedback
+    ui_redraw();
 }
 
 // ============================================================================
-// FACE
+// PAGE 2: ACTIVITIES
 // ============================================================================
-void vm_ui_create(lv_disp_t *disp, vm_ui_dismiss_cb_t on_dismiss)
+static void row_event_cb(lv_event_t *e)
 {
-    memset(&s_ui, 0, sizeof(s_ui));
-    s_on_dismiss = on_dismiss;
+    if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+    size_t i = (size_t)(intptr_t)lv_event_get_user_data(e);
+    if (i >= s_ui.n_defs) return;
+    s_ui.confirm_def = s_ui.defs[i];
+    s_ui.confirm_start = true;
+    ui_redraw();
+}
 
-    lv_obj_t *scr = lv_disp_get_scr_act(disp);
-    lv_obj_set_style_bg_color(scr, lv_color_hex(COL_BG), 0);
-    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+static void stop_event_cb(lv_event_t *e)
+{
+    if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+    s_ui.confirm_stop = true;
+    ui_redraw();
+}
 
+// (Re)builds the list when the catalog changes
+static void list_rebuild_if_needed(void)
+{
+    uint32_t v = activity_catalog_version();
+    if (v == s_ui.list_version) return;
+    s_ui.list_version = v;
+    s_ui.n_defs = activity_catalog_get(s_ui.defs, VM_ACTIVITY_MAX);
+
+    lv_obj_clean(s_ui.list);
+    for (size_t i = 0; i < s_ui.n_defs; i++) {
+        const vm_activity_def_t *d = &s_ui.defs[i];
+        lv_obj_t *row = lv_obj_create(s_ui.list);
+        lv_obj_set_size(row, LV_PCT(100), ROW_H);
+        lv_obj_set_style_bg_color(row, lv_color_hex(COL_CARD_BG), 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(COL_CARD_BORDER), LV_STATE_PRESSED);
+        lv_obj_set_style_border_color(row, lv_color_hex(d->color), 0);
+        lv_obj_set_style_border_width(row, 1, 0);
+        lv_obj_set_style_radius(row, 10, 0);
+        lv_obj_set_style_pad_hor(row, 6, 0);
+        lv_obj_set_style_pad_ver(row, 0, 0);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_SCROLL_ON_FOCUS);
+        lv_obj_add_event_cb(row, row_event_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+        lv_obj_t *ic = make_label(row, &vm_font_icons_28, d->color, icon_glyph(d->icon));
+        lv_obj_align(ic, LV_ALIGN_LEFT_MID, 0, 0);
+        lv_obj_t *nm = make_label(row, &vm_font_text_24, COL_TEXT, "");
+        set_fitted_name(nm, d->name, LIST_W - 2 - 12 - 40);
+        lv_obj_align(nm, LV_ALIGN_LEFT_MID, 40, 0);
+    }
+}
+
+static void create_activity_page(lv_obj_t *tile)
+{
+    // Picker
+    s_ui.pick = lv_obj_create(tile);
+    lv_obj_remove_style_all(s_ui.pick);
+    lv_obj_set_size(s_ui.pick, LV_PCT(100), LV_PCT(100));
+    lv_obj_clear_flag(s_ui.pick, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *title = make_label(s_ui.pick, &vm_font_text_16, COL_TEXT_SOFT, "¿Qué vas a hacer?");
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 6);
+
+    s_ui.list = lv_obj_create(s_ui.pick);
+    lv_obj_remove_style_all(s_ui.list);
+    lv_obj_set_size(s_ui.list, LIST_W, 3 * ROW_H + 2 * 8);
+    lv_obj_align(s_ui.list, LV_ALIGN_TOP_MID, 0, 32);
+    lv_obj_set_flex_flow(s_ui.list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_ui.list, 8, 0);
+    lv_obj_set_scroll_dir(s_ui.list, LV_DIR_VER);   // sideways swipes go to the pages
+    lv_obj_set_scrollbar_mode(s_ui.list, LV_SCROLLBAR_MODE_ACTIVE);
+
+    // Running activity
+    s_ui.run = lv_obj_create(tile);
+    lv_obj_remove_style_all(s_ui.run);
+    lv_obj_set_size(s_ui.run, LV_PCT(100), LV_PCT(100));
+    lv_obj_clear_flag(s_ui.run, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_ui.run, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *hdr = lv_obj_create(s_ui.run);
+    lv_obj_remove_style_all(hdr);
+    lv_obj_set_size(hdr, 224, 42);              // room for a 2-line long name
+    lv_obj_align(hdr, LV_ALIGN_TOP_MID, 0, 4);
+    lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(hdr, 8, 0);
+    lv_obj_clear_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
+    s_ui.run_icon = make_label(hdr, &vm_font_icons_28, COL_GREEN, icon_glyph(VM_ICON_WALK));
+    s_ui.run_name = make_label(hdr, &vm_font_text_24, COL_TEXT, "");
+
+    // Elapsed minutes: big number + "min"
+    lv_obj_t *el = lv_obj_create(s_ui.run);
+    lv_obj_remove_style_all(el);
+    lv_obj_set_size(el, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_align(el, LV_ALIGN_TOP_MID, 0, 48);
+    lv_obj_set_flex_flow(el, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(el, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END);
+    lv_obj_set_style_pad_column(el, 6, 0);
+    lv_obj_clear_flag(el, LV_OBJ_FLAG_SCROLLABLE);
+    s_ui.run_min = make_label(el, &vm_font_clock_72, COL_TEXT, "0");
+    s_ui.run_min_unit = make_label(el, &vm_font_text_24, COL_TEXT_SOFT, "min");
+
+    s_ui.run_goal_bar = lv_bar_create(s_ui.run);
+    lv_obj_set_size(s_ui.run_goal_bar, 200, 12);
+    lv_obj_align(s_ui.run_goal_bar, LV_ALIGN_TOP_MID, 0, 110);
+    lv_obj_set_style_bg_color(s_ui.run_goal_bar, lv_color_hex(COL_CARD_BORDER), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_ui.run_goal_bar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_ui.run_goal_bar, lv_color_hex(COL_GREEN), LV_PART_INDICATOR);
+    lv_bar_set_range(s_ui.run_goal_bar, 0, 1000);
+
+    s_ui.run_goal_txt = make_label(s_ui.run, &vm_font_text_16, COL_MUTED, "");
+    lv_obj_align(s_ui.run_goal_txt, LV_ALIGN_TOP_MID, 0, 128);
+
+    lv_obj_t *stop = lv_btn_create(s_ui.run);
+    lv_obj_set_size(stop, 212, BTN_H_BIG);
+    lv_obj_align(stop, LV_ALIGN_BOTTOM_MID, 0, -18);
+    lv_obj_set_style_bg_color(stop, lv_color_hex(COL_BTN_RED), 0);
+    lv_obj_set_style_radius(stop, 10, 0);
+    lv_obj_set_style_shadow_width(stop, 0, 0);
+    lv_obj_add_event_cb(stop, stop_event_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *sl = make_label(stop, &vm_font_text_24, 0xFFFFFF, "TERMINAR");
+    lv_obj_center(sl);
+}
+
+static void refresh_activity_page(const vm_session_info_t *ss, const vm_activity_summary_t *a, int64_t now_ms)
+{
+    list_rebuild_if_needed();
+    set_hidden(s_ui.pick, ss->active);
+    set_hidden(s_ui.run, !ss->active);
+    if (!ss->active) return;
+
+    char buf[48];
+    const vm_activity_def_t *d = &ss->def;
+    set_text(s_ui.run_icon, icon_glyph(d->icon));
+    set_text_color(s_ui.run_icon, d->color);
+    // Header: shrink-wrap short names (centred with the icon), cap long ones
+    lv_point_t sz;
+    lv_txt_get_size(&sz, d->name, &vm_font_text_24, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    if (sz.x <= 180) {
+        if (lv_obj_get_style_text_font(s_ui.run_name, LV_PART_MAIN) != &vm_font_text_24)
+            lv_obj_set_style_text_font(s_ui.run_name, &vm_font_text_24, 0);
+        lv_label_set_long_mode(s_ui.run_name, LV_LABEL_LONG_WRAP);
+        lv_obj_set_size(s_ui.run_name, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        set_text(s_ui.run_name, d->name);
+    } else {
+        set_fitted_name(s_ui.run_name, d->name, 180);
+    }
+
+    snprintf(buf, sizeof(buf), "%u", (unsigned)(ss->elapsed_s / 60));
+    set_text(s_ui.run_min, buf);
+    set_text_color(s_ui.run_min, d->color);
+
+    if (d->goal_min) {
+        set_hidden(s_ui.run_goal_bar, false);
+        uint32_t permille = ss->elapsed_s * 1000u / ((uint32_t)d->goal_min * 60u);
+        int32_t value = permille > 1000 ? 1000 : (int32_t)permille;
+        if (lv_bar_get_value(s_ui.run_goal_bar) != value) lv_bar_set_value(s_ui.run_goal_bar, value, LV_ANIM_OFF);
+        lv_color_t c = lv_color_hex(d->color);
+        if (lv_color_to32(lv_obj_get_style_bg_color(s_ui.run_goal_bar, LV_PART_INDICATOR)) != lv_color_to32(c)) {
+            lv_obj_set_style_bg_color(s_ui.run_goal_bar, c, LV_PART_INDICATOR);
+        }
+        if (ss->goal_reached) {
+            set_text(s_ui.run_goal_txt, "¡Objetivo cumplido!");
+            set_text_color(s_ui.run_goal_txt, COL_GREEN);
+        } else {
+            snprintf(buf, sizeof(buf), "Objetivo: %u min", (unsigned)d->goal_min);
+            set_text(s_ui.run_goal_txt, buf);
+            set_text_color(s_ui.run_goal_txt, COL_MUTED);
+        }
+    } else {
+        // No goal: show the live movement level instead
+        set_hidden(s_ui.run_goal_bar, true);
+        bool fresh = a->last_window_ms > 0 && now_ms - a->last_window_ms <= ACT_STALE_MS;
+        uint8_t level = a->last_level > 3 ? 3 : a->last_level;
+        set_text(s_ui.run_goal_txt, fresh ? NIVELES[level] : "Midiendo actividad...");
+        set_text_color(s_ui.run_goal_txt, (fresh && level > 0) ? COL_GREEN : COL_MUTED);
+    }
+}
+
+// ============================================================================
+// PAGE 1: FACE
+// ============================================================================
+static void card_event_cb(lv_event_t *e)
+{
+    if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+    lv_obj_set_tile(s_ui.tv, s_ui.tile_act, LV_ANIM_ON);
+}
+
+static void update_dots(void)
+{
+    bool on_act = lv_tileview_get_tile_act(s_ui.tv) == s_ui.tile_act;
+    set_bg_color(s_ui.dot[0], on_act ? COL_CARD_BORDER : COL_TEXT);
+    set_bg_color(s_ui.dot[1], on_act ? COL_TEXT : COL_CARD_BORDER);
+}
+
+static void tv_event_cb(lv_event_t *e)
+{
+    if (lv_event_get_code(e) == LV_EVENT_VALUE_CHANGED) update_dots();
+}
+
+static void create_face(lv_obj_t *tile)
+{
     // Top bar: WiFi | BLE/GPS | battery
-    s_ui.lbl_wifi = make_label(scr, &vm_font_text_16, COL_MUTED, LV_SYMBOL_WIFI " --");
+    s_ui.lbl_wifi = make_label(tile, &vm_font_text_16, COL_MUTED, LV_SYMBOL_WIFI " --");
     lv_obj_align(s_ui.lbl_wifi, LV_ALIGN_TOP_LEFT, 8, 4);
-
-    s_ui.lbl_gps = make_label(scr, &vm_font_text_16, COL_MUTED, LV_SYMBOL_BLUETOOTH " --");
+    s_ui.lbl_gps = make_label(tile, &vm_font_text_16, COL_MUTED, LV_SYMBOL_BLUETOOTH " --");
     lv_obj_align(s_ui.lbl_gps, LV_ALIGN_TOP_MID, 0, 4);
-
-    s_ui.lbl_bat = make_label(scr, &vm_font_text_16, COL_BLUE, LV_SYMBOL_BATTERY_EMPTY " --%");
+    s_ui.lbl_bat = make_label(tile, &vm_font_text_16, COL_BLUE, LV_SYMBOL_BATTERY_EMPTY " --%");
     lv_obj_align(s_ui.lbl_bat, LV_ALIGN_TOP_RIGHT, -8, 4);
 
 #if VM_POWER_DEBUG_SCREEN
-    // Debug only: raw PMU values under the top bar (see app_state.h)
-    s_ui.lbl_debug = make_label(scr, LV_FONT_DEFAULT, COL_MUTED, "");
+    s_ui.lbl_debug = make_label(tile, LV_FONT_DEFAULT, COL_MUTED, "");
     lv_obj_align(s_ui.lbl_debug, LV_ALIGN_TOP_MID, 0, 22);
 #endif
 
-    // Clock (no seconds: calmer for the user, one redraw per minute)
-    s_ui.lbl_time = make_label(scr, &vm_font_clock_72, COL_TEXT, "--:--");
+    // Clock (no seconds) and date (full weekday name, no year)
+    s_ui.lbl_time = make_label(tile, &vm_font_clock_72, COL_TEXT, "--:--");
     lv_obj_align(s_ui.lbl_time, LV_ALIGN_TOP_MID, 0, CLOCK_Y);
 
-    // Date: full weekday name (orientation), no year
-    s_ui.lbl_date = make_label(scr, &vm_font_text_24, COL_TEXT_SOFT, "Esperando la hora");
+    s_ui.lbl_date = make_label(tile, &vm_font_text_24, COL_TEXT_SOFT, "Esperando la hora");
     lv_obj_set_width(s_ui.lbl_date, 232);
     lv_label_set_long_mode(s_ui.lbl_date, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(s_ui.lbl_date, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(s_ui.lbl_date, LV_ALIGN_TOP_MID, 0, DATE_Y);
 
-    // Activity card: active time today, current level bar, level text
-    s_ui.card = lv_obj_create(scr);
+    // Activity card (tap -> activity page)
+    s_ui.card = lv_obj_create(tile);
     lv_obj_set_size(s_ui.card, CARD_W, CARD_H);
-    lv_obj_align(s_ui.card, LV_ALIGN_BOTTOM_MID, 0, -6);
+    lv_obj_align(s_ui.card, LV_ALIGN_BOTTOM_MID, 0, -16);
     lv_obj_set_style_bg_color(s_ui.card, lv_color_hex(COL_CARD_BG), 0);
+    lv_obj_set_style_bg_color(s_ui.card, lv_color_hex(COL_CARD_BORDER), LV_STATE_PRESSED);
     lv_obj_set_style_border_color(s_ui.card, lv_color_hex(COL_CARD_BORDER), 0);
     lv_obj_set_style_border_width(s_ui.card, 1, 0);
     lv_obj_set_style_radius(s_ui.card, 12, 0);
-    lv_obj_set_style_pad_all(s_ui.card, CARD_PAD, 0);
+    lv_obj_set_style_pad_hor(s_ui.card, 10, 0);
+    lv_obj_set_style_pad_ver(s_ui.card, 8, 0);
     lv_obj_clear_flag(s_ui.card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(s_ui.card, card_event_cb, LV_EVENT_CLICKED, NULL);
 
     s_ui.lbl_act_title = make_label(s_ui.card, &vm_font_text_16, COL_MUTED, "Activo hoy");
+    lv_label_set_long_mode(s_ui.lbl_act_title, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(s_ui.lbl_act_title, 104);
     lv_obj_align(s_ui.lbl_act_title, LV_ALIGN_TOP_LEFT, 0, 6);
 
     s_ui.lbl_act_value = make_label(s_ui.card, &vm_font_text_24, COL_GREEN, "0 min");
@@ -296,7 +706,8 @@ void vm_ui_create(lv_disp_t *disp, vm_ui_dismiss_cb_t on_dismiss)
         lv_obj_set_style_radius(seg, 3, 0);
         lv_obj_set_style_bg_opa(seg, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(seg, lv_color_hex(COL_CARD_BORDER), 0);
-        lv_obj_align(seg, LV_ALIGN_TOP_LEFT, i * (BAR_SEG_W + BAR_SEG_GAP), 36);
+        lv_obj_align(seg, LV_ALIGN_TOP_LEFT, i * (BAR_SEG_W + BAR_SEG_GAP), 34);
+        lv_obj_clear_flag(seg, LV_OBJ_FLAG_CLICKABLE);
         s_ui.bar[i] = seg;
     }
 
@@ -319,7 +730,6 @@ static void refresh_top_bar(const vm_state_t *s)
         set_text_color(s_ui.lbl_wifi, COL_RED);
     }
 
-    // GPS (comes from the phone over BLE)
     if (s->gps_valid) {
         set_text(s_ui.lbl_gps, LV_SYMBOL_GPS " OK");
         set_text_color(s_ui.lbl_gps, COL_GREEN);
@@ -328,7 +738,6 @@ static void refresh_top_bar(const vm_state_t *s)
         set_text_color(s_ui.lbl_gps, COL_MUTED);
     }
 
-    // Battery: icon by level, "~" = estimated from voltage, charge symbol when charging
     if (s->battery_valid) {
         uint8_t p = s->battery_pct;
         const char *icon = p > 80 ? LV_SYMBOL_BATTERY_FULL
@@ -339,7 +748,7 @@ static void refresh_top_bar(const vm_state_t *s)
         snprintf(buf, sizeof(buf), "%s%s %s%u%%", s->charging ? LV_SYMBOL_CHARGE " " : "",
                  icon, s->battery_from_voltage ? "~" : "", p);
     } else if (s->usb_connected) {
-        snprintf(buf, sizeof(buf), LV_SYMBOL_USB " --%%");     // USB power, no battery reading
+        snprintf(buf, sizeof(buf), LV_SYMBOL_USB " --%%");
     } else {
         snprintf(buf, sizeof(buf), LV_SYMBOL_BATTERY_EMPTY " --%%");
     }
@@ -358,7 +767,7 @@ static void refresh_clock(const vm_state_t *s)
     if (!s->time_valid) return;     // keeps "--:--" / "Esperando la hora"
 
     snprintf(buf, sizeof(buf), "%02d:%02d", s->rtc_time.tm_hour, s->rtc_time.tm_min);
-    set_text(s_ui.lbl_time, buf);   // re-centring is automatic (aligned to TOP_MID)
+    set_text(s_ui.lbl_time, buf);
 
     int wday = (s->rtc_time.tm_wday >= 0 && s->rtc_time.tm_wday < 7) ? s->rtc_time.tm_wday : 0;
     int mon  = (s->rtc_time.tm_mon  >= 0 && s->rtc_time.tm_mon  < 12) ? s->rtc_time.tm_mon : 0;
@@ -366,13 +775,25 @@ static void refresh_clock(const vm_state_t *s)
     set_text(s_ui.lbl_date, buf);
 }
 
-static void refresh_activity(const vm_activity_summary_t *a, int64_t now_ms)
+static void refresh_card(const vm_activity_summary_t *a, const vm_session_info_t *ss, int64_t now_ms)
 {
     char buf[24];
-    unsigned min = a->active_s_today / 60;
-    if (min < 60) snprintf(buf, sizeof(buf), "%u min", min);
-    else          snprintf(buf, sizeof(buf), "%uh %02um", min / 60, min % 60);  // fits beside the title
-    set_text(s_ui.lbl_act_value, buf);
+    if (ss->active) {
+        // Running activity: its name and elapsed time, in its colour
+        set_text(s_ui.lbl_act_title, ss->def.name);
+        set_text_color(s_ui.lbl_act_title, ss->def.color);
+        fmt_duration(buf, sizeof(buf), ss->elapsed_s);
+        set_text(s_ui.lbl_act_value, buf);
+        set_text_color(s_ui.lbl_act_value, ss->def.color);
+        set_border_color(s_ui.card, ss->def.color);
+    } else {
+        set_text(s_ui.lbl_act_title, "Activo hoy");
+        set_text_color(s_ui.lbl_act_title, COL_MUTED);
+        fmt_duration(buf, sizeof(buf), a->active_s_today);
+        set_text(s_ui.lbl_act_value, buf);
+        set_text_color(s_ui.lbl_act_value, COL_GREEN);
+        set_border_color(s_ui.card, COL_CARD_BORDER);
+    }
 
     bool have  = a->last_window_ms > 0;
     bool fresh = have && now_ms - a->last_window_ms <= ACT_STALE_MS;
@@ -394,10 +815,85 @@ static void refresh_activity(const vm_activity_summary_t *a, int64_t now_ms)
     }
 }
 
-void vm_ui_refresh(const vm_state_t *s, const vm_activity_summary_t *act, int64_t now_ms)
+// ============================================================================
+// PUBLIC
+// ============================================================================
+void vm_ui_create(lv_disp_t *disp, vm_ui_dismiss_cb_t on_dismiss)
 {
+    memset(&s_ui, 0, sizeof(s_ui));
+    s_on_dismiss = on_dismiss;
+
+    lv_obj_t *scr = lv_disp_get_scr_act(disp);
+    lv_obj_set_style_bg_color(scr, lv_color_hex(COL_BG), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_ui.tv = lv_tileview_create(scr);
+    lv_obj_set_size(s_ui.tv, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_opa(s_ui.tv, LV_OPA_TRANSP, 0);
+    lv_obj_set_scrollbar_mode(s_ui.tv, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_event_cb(s_ui.tv, tv_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    s_ui.tile_face = lv_tileview_add_tile(s_ui.tv, 0, 0, LV_DIR_RIGHT);
+    s_ui.tile_act  = lv_tileview_add_tile(s_ui.tv, 1, 0, LV_DIR_LEFT);
+
+    create_face(s_ui.tile_face);
+    create_activity_page(s_ui.tile_act);
+
+    // Page dots (on the screen, above both pages)
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *d = lv_obj_create(scr);
+        lv_obj_remove_style_all(d);
+        lv_obj_set_size(d, 7, 7);
+        lv_obj_set_style_radius(d, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(d, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(d, lv_color_hex(i == 0 ? COL_TEXT : COL_CARD_BORDER), 0);
+        lv_obj_align(d, LV_ALIGN_BOTTOM_MID, i == 0 ? -7 : 7, -4);
+        lv_obj_clear_flag(d, LV_OBJ_FLAG_CLICKABLE);
+        s_ui.dot[i] = d;
+    }
+    s_ui.list_version = 0;          // forces the first list build
+}
+
+static void refresh_all(const vm_state_t *s, const vm_activity_summary_t *act, int64_t now_ms)
+{
+    vm_session_info_t ss;
+    activity_session_get(&ss, now_ms);
+
     refresh_top_bar(s);
     refresh_clock(s);
-    refresh_activity(act, now_ms);
-    popup_update(s);
+    refresh_card(act, &ss, now_ms);
+    refresh_activity_page(&ss, act, now_ms);
+    update_dots();
+    popup_update(s, &ss);
+}
+
+void vm_ui_refresh(const vm_state_t *s, const vm_activity_summary_t *act, int64_t now_ms)
+{
+    s_ui.last_state = *s;
+    s_ui.last_act = *act;
+    s_ui.last_now_ms = now_ms;
+    s_ui.have_last = true;
+    refresh_all(s, act, now_ms);
+}
+
+// Redraw at once after a tap, with the last state (session data is re-read)
+static void ui_redraw(void)
+{
+    if (s_ui.have_last) refresh_all(&s_ui.last_state, &s_ui.last_act, s_ui.last_now_ms);
+}
+
+bool vm_ui_keep_awake(void)
+{
+    return s_ui.popup && (s_ui.popup_mode == POPUP_REMINDER ||
+                          s_ui.popup_mode == POPUP_WIFI_SETUP ||
+                          s_ui.popup_mode == POPUP_IDLE_CHECK);
+}
+
+void vm_ui_go_home(void)
+{
+    s_ui.confirm_start = s_ui.confirm_stop = false;
+    if (lv_tileview_get_tile_act(s_ui.tv) != s_ui.tile_face) {
+        lv_obj_set_tile(s_ui.tv, s_ui.tile_face, LV_ANIM_OFF);
+    }
+    ui_redraw();
 }

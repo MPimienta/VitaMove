@@ -24,6 +24,8 @@
 #include "telemetry.h"
 #include "accelerometer.h"
 #include "activity.h"
+#include "activity_catalog.h"
+#include "activity_session.h"
 #include "rtc.h"
 #include "display.h"
 
@@ -67,6 +69,11 @@ void app_main(void)
     if (!activity_init()) {
         ESP_LOGE(TAG, "Sin memoria para el buffer de actividad; no se enviará actividad.");
     }
+
+    // --- Activities the user can start (saved list or defaults) ---
+    // After NVS: also closes a session that a reboot interrupted.
+    activity_catalog_init();
+    activity_session_init();
 
     // --- Pila de red ---
     ESP_ERROR_CHECK(esp_netif_init());
@@ -131,7 +138,7 @@ void app_main(void)
 
     // --- Tasks ---
     xTaskCreate(task_power_management, "Power_Task", 4096, NULL, 6, NULL);
-    xTaskCreate(task_display, "Display_Task", 4096, NULL, 5, NULL);
+    xTaskCreate(task_display, "Display_Task", 6144, NULL, 5, NULL);   // more UI than before
     xTaskCreate(task_accelerometer, "Accel_Task", 4096, NULL, 5, NULL);
     xTaskCreate(task_microphone, "Mic_Task", 4096, NULL, 5, NULL);
     xTaskCreate(task_rtc, "RTC_Task", 4096, NULL, 5, NULL);

@@ -4,6 +4,7 @@
 #include "app_config.h"
 #include "app_state.h"
 #include "activity.h"
+#include "activity_session.h"
 #include "hw_init.h"
 #include "rtc.h"
 #include "vibration.h"
@@ -27,6 +28,34 @@
 
 static const char *TAG = "VitaMove_Display";
 
+// ----------------------------------------------------------------------------
+// Orientation (can be overridden in board_config.h)
+// On the T-Watch 2020 V3 the FT6336 reports coordinates rotated 180° relative
+// to the ST7789 image (top-right touch arrived as bottom-left), so both touch
+// axes are mirrored. That also fixes swipes: with X reversed, a swipe towards
+// the activity page was read as a swipe in a direction with no page, and
+// LVGL treated it as a plain tap.
+//
+// VM_DISPLAY_ROTATE_180: set to 1 only if the IMAGE itself is upside down
+// (text upside down). The touch follows automatically.
+// VM_TOUCH_DEBUG: 1 = log every press (x, y) to check the calibration.
+// ----------------------------------------------------------------------------
+#ifndef VM_DISPLAY_ROTATE_180
+#define VM_DISPLAY_ROTATE_180   0
+#endif
+#ifndef VM_TOUCH_MIRROR_X
+#define VM_TOUCH_MIRROR_X       1
+#endif
+#ifndef VM_TOUCH_MIRROR_Y
+#define VM_TOUCH_MIRROR_Y       1
+#endif
+#ifndef VM_TOUCH_SWAP_XY
+#define VM_TOUCH_SWAP_XY        0
+#endif
+#ifndef VM_TOUCH_DEBUG
+#define VM_TOUCH_DEBUG          0
+#endif
+
 // Reminder vibration: 3 pulses now, repeated every 30 s while the pop-up is
 // up, for at most 5 minutes (the pop-up itself stays until dismissed).
 #define ALARM_VIBE_PULSES       3
@@ -34,6 +63,15 @@ static const char *TAG = "VitaMove_Display";
 #define ALARM_VIBE_OFF_MS       250
 #define ALARM_VIBE_REPEAT_MS    30000
 #define ALARM_VIBE_MAX_MS       (5 * 60 * 1000)
+
+// Activity session notices
+#define GOAL_VIBE_PULSES        2       // goal reached
+#define GOAL_VIBE_ON_MS         300
+#define GOAL_VIBE_OFF_MS        200
+#define IDLE_VIBE_PULSES        3       // "¿Sigues...?"
+#define IDLE_VIBE_ON_MS         400
+#define IDLE_VIBE_OFF_MS        250
+#define AUTOSTOP_VIBE_ON_MS     800     // ended by itself: one long pulse
 
 static esp_lcd_panel_handle_t s_lcd_panel = NULL;
 static bool s_display_awake = false;
@@ -85,6 +123,42 @@ static void alarm_vibration_update(bool alarm_active)
     }
     was_active = alarm_active;
 }
+
+// Session goal / idle check / max time. Runs every loop, screen on or off.
+// Returns true if the screen should wake to show a notice.
+static bool session_update(void)
+{
+    vm_activity_summary_t act;
+    activity_get_summary(&act);
+    uint32_t ev = activity_session_tick(esp_timer_get_time() / 1000, &act);
+
+    if (ev & VM_SESSION_EV_IDLE_PROMPT) {
+        vibration_pattern(IDLE_VIBE_PULSES, IDLE_VIBE_ON_MS, IDLE_VIBE_OFF_MS);
+    } else if (ev & VM_SESSION_EV_AUTO_STOP) {
+        vibration_pattern(1, AUTOSTOP_VIBE_ON_MS, 0);
+    } else if (ev & VM_SESSION_EV_GOAL) {
+        vibration_pattern(GOAL_VIBE_PULSES, GOAL_VIBE_ON_MS, GOAL_VIBE_OFF_MS);
+    }
+    return ev != 0;
+}
+
+#if VM_TOUCH_DEBUG
+// Wraps the touch driver's read function and logs press/release with the
+// coordinates LVGL receives (after mirroring). Top-left should be ~(0,0).
+static void (*s_touch_read_orig)(lv_indev_drv_t *, lv_indev_data_t *);
+
+static void touch_read_debug(lv_indev_drv_t *drv, lv_indev_data_t *data)
+{
+    static lv_indev_state_t last = LV_INDEV_STATE_RELEASED;
+    s_touch_read_orig(drv, data);
+    if (data->state != last) {
+        ESP_LOGI(TAG, "Toque %s en x=%d y=%d",
+                 data->state == LV_INDEV_STATE_PRESSED ? "PULSAR" : "soltar",
+                 (int)data->point.x, (int)data->point.y);
+        last = data->state;
+    }
+}
+#endif
 
 static void refresh_ui(void)
 {
@@ -144,7 +218,12 @@ void task_display(void *pvParameters)
             .rst_gpio_num = -1,
             .int_gpio_num = TOUCH_IRQ_PIN,
             .levels = { .interrupt = 0 },
-            .flags = { .swap_xy = 0, .mirror_x = 0, .mirror_y = 0 },
+            .flags = {
+                .swap_xy  = VM_TOUCH_SWAP_XY,
+                // Rotating the image 180° flips the touch mapping once more
+                .mirror_x = VM_TOUCH_MIRROR_X ^ VM_DISPLAY_ROTATE_180,
+                .mirror_y = VM_TOUCH_MIRROR_Y ^ VM_DISPLAY_ROTATE_180,
+            },
         };
         if (esp_lcd_touch_new_i2c_ft5x06(tp_io, &tp_cfg, &tp_handle) != ESP_OK) {
             ESP_LOGW(TAG, "FT6336U no respondió, continuando sin táctil.");
@@ -153,7 +232,8 @@ void task_display(void *pvParameters)
     }
 
     // 3. LVGL port
-    const lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+    lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+    lvgl_cfg.task_stack = 8192;     // tap handlers build pop-ups and write NVS (session start/stop)
     if (lvgl_port_init(&lvgl_cfg) != ESP_OK) {
         ESP_LOGE(TAG, "Error iniciando esp_lvgl_port.");
         vTaskDelete(NULL);
@@ -167,7 +247,8 @@ void task_display(void *pvParameters)
         .hres = LCD_H_RES,
         .vres = LCD_V_RES,
         .monochrome = false,
-        .rotation = { .swap_xy = false, .mirror_x = false, .mirror_y = false },
+        .rotation = { .swap_xy = false,
+                      .mirror_x = VM_DISPLAY_ROTATE_180, .mirror_y = VM_DISPLAY_ROTATE_180 },
         .flags = { .buff_dma = true },
     };
     lv_disp_t *disp = lvgl_port_add_disp(&disp_cfg);
@@ -177,7 +258,15 @@ void task_display(void *pvParameters)
             .disp = disp,
             .handle = tp_handle,
         };
-        lvgl_port_add_touch(&touch_cfg);
+        lv_indev_t *touch = lvgl_port_add_touch(&touch_cfg);
+#if VM_TOUCH_DEBUG
+        if (touch && touch->driver && touch->driver->read_cb) {
+            s_touch_read_orig = touch->driver->read_cb;
+            touch->driver->read_cb = touch_read_debug;
+        }
+#else
+        (void)touch;
+#endif
     }
 
     // 4. Build the face and switch the screen on
@@ -194,8 +283,9 @@ void task_display(void *pvParameters)
         EventBits_t ev = xEventGroupClearBits(g_events, DISPLAY_WAKE_BIT);
         bool external_wake = (ev & DISPLAY_WAKE_BIT) != 0;
 
-        // Vibration does not depend on the screen state or the LVGL lock
+        // Vibration and the session checks do not depend on the screen state
         alarm_vibration_update(vm_state_get().alarm_triggered);
+        if (session_update()) external_wake = true;
 
         if (lvgl_port_lock(50)) {
             uint32_t inactive_ms = lv_disp_get_inactive_time(disp);
@@ -216,8 +306,10 @@ void task_display(void *pvParameters)
                 }
                 refresh_ui();
 
-                // Stay on while a pop-up (reminder / WiFi setup) is shown
-                if (!vm_ui_popup_visible() && inactive_ms >= DISPLAY_TIMEOUT_MS) {
+                // Stay on while a reminder, WiFi setup or "¿Sigues...?" is shown
+                if (!vm_ui_keep_awake() && inactive_ms >= DISPLAY_TIMEOUT_MS) {
+                    vm_ui_go_home();            // wake up on the face, not a menu
+                    lv_refr_now(disp);          // draw it before the panel goes off
                     display_set_power(false);
                     lvgl_port_unlock();
                     vTaskDelay(pdMS_TO_TICKS(150));

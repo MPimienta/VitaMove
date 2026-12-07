@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include "app_config.h"
+#include "activity_session.h"
 
 #ifdef ESP_PLATFORM
 #include "freertos/FreeRTOS.h"
@@ -160,6 +161,7 @@ static void close_window(void)
         w.mag_max_g  = s_max;
         w.enmo_mg    = (float)(s_enmo_sum / (double)s_n * 1000.0);
         w.level      = level_from_enmo(w.enmo_mg);
+        w.session_id = activity_session_current_id();
         push_window(&w);                // no-op without a buffer...
         summary_add(w.level, s_t_last); // ...but the screen summary still updates
     }
