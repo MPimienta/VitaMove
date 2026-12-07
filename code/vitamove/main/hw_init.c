@@ -82,7 +82,7 @@ esp_err_t init_i2s_mic(void) {
         },
     };
     // If recordings come out silent (RMS ~0), the mic may be on the other slot:
-    pdm_rx_cfg.slot_cfg.slot_mask = I2S_PDM_SLOT_RIGHT;
+    // pdm_rx_cfg.slot_cfg.slot_mask = I2S_PDM_SLOT_RIGHT;
 
     // Channel remains initialized but DISABLED (push-to-talk, Task 3):
     // Mic task does i2s_channel_enable() when starting to record
@@ -135,5 +135,15 @@ void scan_i2c_devices(void)
         esp_err_t err = i2c_master_probe(devs[i].bus, devs[i].addr, 100);
         if (err == ESP_OK) ESP_LOGI(TAG, "  [OK]  %s en 0x%02X", devs[i].name, devs[i].addr);
         else               ESP_LOGW(TAG, "  [--]  %s en 0x%02X no responde", devs[i].name, devs[i].addr);
+    }
+
+    // Model check: V1, V2 and V3 have the same chips above. Only the V2 has a
+    // DRV2605L, and the V2 has no speaker and no microphone (GPS instead).
+    if (i2c_bus_0_handle &&
+        i2c_master_probe(i2c_bus_0_handle, ADDR_DRV2605, 100) == ESP_OK) {
+        ESP_LOGW(TAG, "  DRV2605L en 0x%02X: esto es un T-Watch 2020 V2 "
+                      "(sin altavoz ni micrófono).", ADDR_DRV2605);
+    } else {
+        ESP_LOGI(TAG, "  Sin DRV2605L: T-Watch 2020 V1 o V3 (con altavoz; micrófono solo en V3).");
     }
 }

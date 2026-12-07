@@ -23,6 +23,7 @@
 #include "ota_manager.h"
 #include "telemetry.h"
 #include "microphone.h"
+#include "speaker.h"
 #include "accelerometer.h"
 #include "activity.h"
 #include "rtc.h"
@@ -134,6 +135,13 @@ void app_main(void)
     // Not critical: without it the watch works, but voice commands don't.
     if (mic_start() != ESP_OK) {
         ESP_LOGE(TAG, "Micrófono no disponible; comandos de voz desactivados.");
+    }
+
+    // Not critical either: without it there are no sounds, only vibration
+    if (speaker_init() == ESP_OK) {
+        speaker_start_test_task();      // only if SPEAKER_DEBUG_TEST_PERIOD_MS > 0
+    } else {
+        ESP_LOGE(TAG, "Altavoz no disponible.");
     }
 
     xTaskCreate(task_power_management, "Power_Task", 4096, NULL, 6, NULL);

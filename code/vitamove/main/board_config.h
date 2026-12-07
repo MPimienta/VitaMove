@@ -25,15 +25,24 @@
 #define ADDR_BMA423                 0x19
 #define ADDR_PCF8563                0x51
 #define ADDR_FT6336                 0x38
+#define ADDR_DRV2605                0x5A    // haptic driver: only on T-Watch 2020 V2
 
 // AXP202: control register over power output
 #define AXP202_REG_POWER_OUT_CTRL   0x12
 #define AXP202_LDO2_BIT             (1 << 2)   // LDO2: display/backlight
+#define AXP202_LDO4_BIT             (1 << 3)   // LDO4: audio amplifier on 2020 V3
+#define AXP202_LDO3_BIT             (1 << 6)   // LDO3: audio amplifier on 2020 V1 (unused on V3)
 
 // I2S (Mic PDM SPM1423HM4H-B)
 #define I2S_MIC_PORT                I2S_NUM_0
 #define I2S_MIC_CLK                 0
 #define I2S_MIC_DATA                2
+
+// I2S (Speaker amplifier MAX98357A). I2S1: PDM RX only works on I2S0.
+#define SPK_I2S_PORT                I2S_NUM_1
+#define SPK_I2S_BCK                 26
+#define SPK_I2S_WS                  25
+#define SPK_I2S_DOUT                33
 
 // SPI (Display ST7789V)
 #define TFT_SPI_HOST                SPI3_HOST

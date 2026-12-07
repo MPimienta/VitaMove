@@ -53,7 +53,12 @@
 #define MIC_DMA_DESC_NUM                8       // 8 x 480 frames = 240 ms of audio
 #define MIC_DMA_FRAME_NUM               480     //   buffered (default was ~90 ms)
 #define MIC_TASK_STACK                  8192    // raise when the recogniser is added
-#define MIC_DEBUG_AUTORECORD_PERIOD_MS  5       // >0: records only every N ms (to test without display)
+#define MIC_DEBUG_AUTORECORD_PERIOD_MS  0       // >0: records only every N ms (to test without display)
+
+// Speaker (MAX98357A)
+#define SPK_SAMPLE_RATE_HZ              16000
+#define SPEAKER_DEBUG_TEST_PERIOD_MS    10       // >0: plays 3 test tones every N ms
+#define SPEAKER_DEBUG_VOLUME_PCT        50      // test volume (100 = ~1 W, very loud)
 
 // Voice command feedback (motor)
 #define VOICE_URGENT_QUEUE_WAIT_MS      200     // max wait for room in the queue (SOS only)
