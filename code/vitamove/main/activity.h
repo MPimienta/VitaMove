@@ -11,6 +11,9 @@
 // buffer until telemetry sends them in batches, each one with its own
 // timestamp. If there is no connection the windows keep piling up (up to
 // ACTIVITY_BUFFER_WINDOWS; after that the oldest are dropped).
+//
+// A small daily summary (active time today, latest level) is kept apart from
+// the buffer for the watch screen, so it does not depend on what was sent.
 // ============================================================================
 
 typedef struct {
@@ -23,6 +26,15 @@ typedef struct {
     float    enmo_mg;       // mean of max(0, |a| - 1 g), milli-g (activity)
     uint8_t  level;         // 0 sedentary, 1 light, 2 moderate, 3 vigorous
 } vm_activity_window_t;
+
+// Daily summary for the screen
+typedef struct {
+    uint32_t active_s_today;    // time at level >= 1 since local midnight
+                                // (since boot while the clock is not set; not
+                                // kept across reboots)
+    uint8_t  last_level;        // level of the latest finished window
+    int64_t  last_window_ms;    // esp_timer ms when that window ended, 0 = none yet
+} vm_activity_summary_t;
 
 // Call once before the tasks start. Returns false if there is no memory.
 bool     activity_init(void);
@@ -41,3 +53,6 @@ void     activity_commit(uint32_t last_seq);
 
 size_t   activity_pending(void);   // windows waiting to be sent
 uint32_t activity_dropped(void);   // windows lost because the buffer was full
+
+// Display task: today's summary (any task may call it)
+void     activity_get_summary(vm_activity_summary_t *out);

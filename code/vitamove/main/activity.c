@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "app_config.h"
 
@@ -27,6 +28,9 @@ static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 // is discarded (task stalled, sensor failing...).
 #define MIN_FILL_PCT      50
 
+// Wall-clock times before this mean the clock is not set yet (2024-01-01)
+#define MIN_VALID_EPOCH_S 1704067200
+
 // ---------------------------------------------------------------------------
 // Ring buffer (shared: producer = accelerometer task, consumer = telemetry)
 // ---------------------------------------------------------------------------
@@ -35,6 +39,14 @@ static size_t   s_head;        // index of the oldest window
 static size_t   s_count;
 static uint32_t s_next_seq = 1;
 static uint32_t s_dropped;
+
+// ---------------------------------------------------------------------------
+// Daily summary for the screen (producer = accelerometer task, any reader)
+// ---------------------------------------------------------------------------
+static uint32_t s_active_s_today;
+static uint8_t  s_last_level;
+static int64_t  s_last_window_ms;
+static int      s_day_key = -1;     // local year*1000 + day of year, -1 = unknown
 
 // ---------------------------------------------------------------------------
 // Current window (only touched by the accelerometer task, no lock needed)
@@ -67,6 +79,48 @@ static uint8_t level_from_enmo(float enmo_mg)
     if (enmo_mg >= ACTIVITY_MODERATE_MG) return 2;
     if (enmo_mg >= ACTIVITY_LIGHT_MG)    return 1;
     return 0;
+}
+
+// Local calendar day, or -1 while the clock is not set. Call outside LOCK().
+static int local_day_key(void)
+{
+    time_t now = time(NULL);
+    if (now < MIN_VALID_EPOCH_S) return -1;
+    struct tm t;
+    localtime_r(&now, &t);
+    return t.tm_year * 1000 + t.tm_yday;
+}
+
+// Must be called with LOCK() held. A new day restarts the counter; while the
+// day is unknown the count simply keeps going (it is adopted once known).
+static void summary_roll_day(int key)
+{
+    if (key < 0) return;
+    if (s_day_key >= 0 && key != s_day_key) s_active_s_today = 0;
+    s_day_key = key;
+}
+
+static void summary_add(uint8_t level, int64_t end_ms)
+{
+    int key = local_day_key();
+    LOCK();
+    summary_roll_day(key);
+    if (level >= 1) s_active_s_today += ACTIVITY_WINDOW_MS / 1000;
+    s_last_level = level;
+    s_last_window_ms = end_ms;
+    UNLOCK();
+}
+
+void activity_get_summary(vm_activity_summary_t *out)
+{
+    if (!out) return;
+    int key = local_day_key();
+    LOCK();
+    summary_roll_day(key);          // midnight passes even without new windows
+    out->active_s_today = s_active_s_today;
+    out->last_level     = s_last_level;
+    out->last_window_ms = s_last_window_ms;
+    UNLOCK();
 }
 
 static void push_window(const vm_activity_window_t *w)
@@ -106,7 +160,8 @@ static void close_window(void)
         w.mag_max_g  = s_max;
         w.enmo_mg    = (float)(s_enmo_sum / (double)s_n * 1000.0);
         w.level      = level_from_enmo(w.enmo_mg);
-        push_window(&w);
+        push_window(&w);                // no-op without a buffer...
+        summary_add(w.level, s_t_last); // ...but the screen summary still updates
     }
     s_open = false;
 }

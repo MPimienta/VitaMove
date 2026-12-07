@@ -12,7 +12,7 @@
 #define TZ_SPAIN            "CET-1CEST,M3.5.0,M10.5.0/3"
 #define LCD_H_RES           240
 #define LCD_V_RES           240
-#define DISPLAY_TIMEOUT_MS  10000
+#define DISPLAY_TIMEOUT_MS  15000   // elderly users read more slowly
 
 // ThingsBoard (MQTT)
 #define THINGSBOARD_URI         "mqtt://eu.thingsboard.cloud"
