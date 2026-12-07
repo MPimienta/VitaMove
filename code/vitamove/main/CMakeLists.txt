@@ -2,7 +2,7 @@ idf_component_register(SRCS "vitamove.c" "app_state.c" "hw_init.c" "pmu.c" "powe
                          "vm_font_clock_72.c" "vm_font_text_24.c" "vm_font_text_16.c" "vm_font_icons_28.c"
                     INCLUDE_DIRS "."
                     REQUIRES freertos esp_timer esp_event esp_netif esp_wifi nvs_flash
-                             esp_driver_gpio esp_driver_i2c esp_driver_i2s esp_driver_spi
+                             esp_driver_gpio esp_driver_i2c esp_driver_i2s esp_driver_spi esp_driver_ledc
                              esp_lcd bt
                              esp_http_client esp_https_ota app_update
                              esp_http_server lwip

@@ -20,6 +20,7 @@
 #include "freertos/event_groups.h"
 
 #include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_lcd_panel_io.h"
@@ -59,6 +60,30 @@ static const char *TAG = "VitaMove_Display";
 #define VM_TOUCH_DEBUG          0
 #endif
 
+// ----------------------------------------------------------------------------
+// Screen power saving
+// While the screen is dark: backlight off, panel in sleep mode (keeps its
+// image), LVGL paused, and this loop checks falls/reminders every
+// LOOP_DARK_MS. A touch wakes the screen through the touch chip's interrupt
+// pin (TOUCH_IRQ_PIN), not by polling.
+// VM_DISPLAY_PAUSE_LVGL 0 = fallback if the interrupt pin does not work on a
+// unit: LVGL keeps running while dark and a touch is noticed as before
+// (costs more battery).
+// ----------------------------------------------------------------------------
+#ifndef VM_DISPLAY_PAUSE_LVGL
+#define VM_DISPLAY_PAUSE_LVGL   1
+#endif
+#define LOOP_AWAKE_MS           250     // clock, countdowns, dimming
+#define LOOP_DARK_MS            500     // falls / reminders / sessions only
+
+// Backlight PWM (TFT_BL) via LEDC
+#define BL_LEDC_MODE            LEDC_LOW_SPEED_MODE
+#define BL_LEDC_TIMER           LEDC_TIMER_0
+#define BL_LEDC_CHANNEL         LEDC_CHANNEL_0
+#define BL_LEDC_RES             LEDC_TIMER_10_BIT
+#define BL_LEDC_MAX_DUTY        ((1u << 10) - 1)
+#define BL_LEDC_FREQ_HZ         5000
+
 // Reminder vibration: 3 pulses when it appears, repeated every 30 s for
 // VM_REMINDER_AWAKE_MS (the pop-up itself stays until dismissed).
 #define ALARM_VIBE_PULSES       3
@@ -85,25 +110,127 @@ static const char *TAG = "VitaMove_Display";
 #define FALL_SENT_VIBE_OFF_MS   300
 
 static esp_lcd_panel_handle_t s_lcd_panel = NULL;
-static bool s_display_awake = false;
+static lv_indev_t *s_touch_indev = NULL;
+static volatile bool s_display_awake = false;   // also read by the touch ISR
+static bool s_backlight_pwm = false;
+static int  s_backlight_pct = -1;
 
-// Must be called with the LVGL port lock held: the panel on/off command uses the
-// same SPI device as LVGL's flush, and SPI transactions on one device are not
-// safe from two tasks at once.
-static void display_set_power(bool on)
+// ----------------------------------------------------------------------------
+// Backlight: PWM brightness (falls back to on/off if LEDC can't be set up)
+// ----------------------------------------------------------------------------
+static void backlight_init(void)
 {
-    if (s_display_awake == on) return;
-    s_display_awake = on;
-
-    if (on) {
-        if (s_lcd_panel) esp_lcd_panel_disp_on_off(s_lcd_panel, true);
-        gpio_set_level(TFT_BL, 1);
-        ESP_LOGI(TAG, "Pantalla encendida.");
-    } else {
-        gpio_set_level(TFT_BL, 0);
-        if (s_lcd_panel) esp_lcd_panel_disp_on_off(s_lcd_panel, false);
-        ESP_LOGI(TAG, "Pantalla en suspensión (toque para despertar).");
+    const ledc_timer_config_t timer = {
+        .speed_mode = BL_LEDC_MODE,
+        .duty_resolution = BL_LEDC_RES,
+        .timer_num = BL_LEDC_TIMER,
+        .freq_hz = BL_LEDC_FREQ_HZ,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    const ledc_channel_config_t channel = {
+        .gpio_num = TFT_BL,
+        .speed_mode = BL_LEDC_MODE,
+        .channel = BL_LEDC_CHANNEL,
+        .timer_sel = BL_LEDC_TIMER,
+        .duty = 0,
+        .hpoint = 0,
+    };
+    esp_err_t err = ledc_timer_config(&timer);
+    if (err == ESP_OK) err = ledc_channel_config(&channel);
+    s_backlight_pwm = (err == ESP_OK);
+    if (!s_backlight_pwm) {
+        ESP_LOGW(TAG, "Brillo regulable no disponible (%s): solo encendido/apagado.", esp_err_to_name(err));
     }
+}
+
+static void backlight_set(int pct)
+{
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    if (pct == s_backlight_pct) return;
+    s_backlight_pct = pct;
+    if (s_backlight_pwm) {
+        ledc_set_duty(BL_LEDC_MODE, BL_LEDC_CHANNEL, (uint32_t)pct * BL_LEDC_MAX_DUTY / 100u);
+        ledc_update_duty(BL_LEDC_MODE, BL_LEDC_CHANNEL);
+    } else {
+        gpio_set_level(TFT_BL, pct > 0);
+    }
+}
+
+// Brightness for the current moment (screen on)
+static int backlight_target(uint32_t inactive_ms)
+{
+    if (vm_ui_alert_active()) return DISPLAY_ALERT_BRIGHTNESS_PCT;
+    if (!vm_ui_keep_awake() && inactive_ms >= DISPLAY_DIM_AFTER_MS) return DISPLAY_DIM_BRIGHTNESS_PCT;
+    return DISPLAY_BRIGHTNESS_PCT;
+}
+
+// ----------------------------------------------------------------------------
+// Touch interrupt (ISR): wakes this task; the screen turns on if it was dark
+// ----------------------------------------------------------------------------
+static void touch_isr(esp_lcd_touch_handle_t tp)
+{
+    (void)tp;
+    // Only while dark: with the screen on, LVGL handles touches, and the chip
+    // pulses this pin many times per second during a swipe
+    if (s_display_awake) return;
+    BaseType_t woken = pdFALSE;
+    if (g_events) xEventGroupSetBitsFromISR(g_events, DISPLAY_WAKE_BIT, &woken);
+    if (woken) portYIELD_FROM_ISR();
+}
+
+// ----------------------------------------------------------------------------
+// Screen on / off. Must be called with the LVGL port lock held: the panel
+// commands use the same SPI device as LVGL's flush, and SPI transactions on
+// one device are not safe from two tasks at once.
+// ----------------------------------------------------------------------------
+static void refresh_ui(void);
+
+static void display_wake(lv_disp_t *disp)
+{
+    if (s_display_awake) return;
+    s_display_awake = true;
+
+    if (s_lcd_panel) {
+        esp_lcd_panel_disp_sleep(s_lcd_panel, false);
+        vTaskDelay(pdMS_TO_TICKS(10));              // ST7789: wait after sleep-out
+        esp_lcd_panel_disp_on_off(s_lcd_panel, true);
+    }
+#if VM_DISPLAY_PAUSE_LVGL
+    lv_timer_enable(true);
+    lvgl_port_resume();
+    // The touch that woke the screen must not also press what is under it
+    if (s_touch_indev) lv_indev_wait_release(s_touch_indev);
+#endif
+    lv_disp_trig_activity(disp);
+    refresh_ui();
+    lv_refr_now(disp);                              // draw before the light comes on
+    backlight_set(backlight_target(0));
+    ESP_LOGI(TAG, "Pantalla encendida.");
+}
+
+static void display_sleep(lv_disp_t *disp)
+{
+    if (!s_display_awake) return;
+    s_display_awake = false;
+
+    vm_ui_go_home();                                // wake up on the face, not a menu
+    lv_refr_now(disp);                              // draw it before the panel sleeps
+    backlight_set(0);
+    if (s_lcd_panel) {
+        esp_lcd_panel_disp_on_off(s_lcd_panel, false);
+        esp_lcd_panel_disp_sleep(s_lcd_panel, true);    // low-power mode, keeps its image
+    }
+#if VM_DISPLAY_PAUSE_LVGL
+    // lvgl_port_stop() only stops LVGL's tick. With the tick frozen, LVGL can
+    // keep answering "next timer in a few ms"; the port task then calls
+    // vTaskDelay(0) in a loop and starves the idle task (task watchdog).
+    // Disabling the timers makes lv_timer_handler() return at once, so the
+    // port task sleeps its maximum time instead.
+    lv_timer_enable(false);
+    lvgl_port_stop();
+#endif
+    ESP_LOGI(TAG, "Pantalla en suspensión (toque para despertar).");
 }
 
 // Called every loop: checks the reminder schedule, then starts, repeats and
@@ -218,6 +345,7 @@ void task_display(void *pvParameters)
 {
     (void)pvParameters;
     vibration_init();
+    backlight_init();
 
     // 1. SPI interface -> ST7789V
     esp_lcd_panel_io_handle_t lcd_io = NULL;
@@ -263,7 +391,8 @@ void task_display(void *pvParameters)
             .y_max = LCD_V_RES,
             .rst_gpio_num = -1,
             .int_gpio_num = TOUCH_IRQ_PIN,
-            .levels = { .interrupt = 0 },
+            .levels = { .interrupt = 0 },           // INT goes low on touch
+            .interrupt_callback = touch_isr,        // wakes the screen
             .flags = {
                 .swap_xy  = VM_TOUCH_SWAP_XY,
                 // Rotating the image 180° flips the touch mapping once more
@@ -305,6 +434,7 @@ void task_display(void *pvParameters)
             .handle = tp_handle,
         };
         lv_indev_t *touch = lvgl_port_add_touch(&touch_cfg);
+        s_touch_indev = touch;
 #if VM_TOUCH_DEBUG
         if (touch && touch->driver && touch->driver->read_cb) {
             s_touch_read_orig = touch->driver->read_cb;
@@ -318,15 +448,14 @@ void task_display(void *pvParameters)
     // 4. Build the face and switch the screen on
     if (lvgl_port_lock(0)) {
         vm_ui_create(disp);
-        refresh_ui();
-        lv_disp_trig_activity(disp);
-        display_set_power(true);
+        display_wake(disp);
         lvgl_port_unlock();
     }
 
-    // 5. Refresh loop and sleep on inactivity
+    // 5. Refresh loop and sleep on inactivity. Waits on DISPLAY_WAKE_BIT, so a
+    // touch (interrupt) or an alert from another task is handled at once.
+    EventBits_t ev = 0;
     while (1) {
-        EventBits_t ev = xEventGroupClearBits(g_events, DISPLAY_WAKE_BIT);
         bool external_wake = (ev & DISPLAY_WAKE_BIT) != 0;
 
         // Falls, reminders and session checks run whether the screen is on or off
@@ -339,14 +468,12 @@ void task_display(void *pvParameters)
             uint32_t inactive_ms = lv_disp_get_inactive_time(disp);
 
             if (!s_display_awake) {
-                if (inactive_ms < 250 || external_wake) {
-                    lv_disp_trig_activity(disp);
-                    refresh_ui();
-                    display_set_power(true);
-                    lvgl_port_unlock();
-                    vTaskDelay(pdMS_TO_TICKS(150));
-                    continue;
-                }
+#if VM_DISPLAY_PAUSE_LVGL
+                bool wake = external_wake;
+#else
+                bool wake = external_wake || inactive_ms < LOOP_DARK_MS;   // LVGL saw a touch
+#endif
+                if (wake) display_wake(disp);
             } else {
                 if (external_wake) {
                     lv_disp_trig_activity(disp);
@@ -354,19 +481,18 @@ void task_display(void *pvParameters)
                 }
                 refresh_ui();
 
-                // Stay on while a reminder, WiFi setup or "¿Sigues...?" is shown
+                // Stay on while a reminder, WiFi setup or "¿Sigues...?" is shown;
+                // otherwise dim first, then off
                 if (!vm_ui_keep_awake() && inactive_ms >= DISPLAY_TIMEOUT_MS) {
-                    vm_ui_go_home();            // wake up on the face, not a menu
-                    lv_refr_now(disp);          // draw it before the panel goes off
-                    display_set_power(false);
-                    lvgl_port_unlock();
-                    vTaskDelay(pdMS_TO_TICKS(150));
-                    continue;
+                    display_sleep(disp);
+                } else {
+                    backlight_set(backlight_target(inactive_ms));
                 }
             }
             lvgl_port_unlock();
         }
 
-        vTaskDelay(pdMS_TO_TICKS(s_display_awake ? 250 : 120));
+        ev = xEventGroupWaitBits(g_events, DISPLAY_WAKE_BIT, pdTRUE, pdFALSE,
+                                 pdMS_TO_TICKS(s_display_awake ? LOOP_AWAKE_MS : LOOP_DARK_MS));
     }
 }

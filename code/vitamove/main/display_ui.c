@@ -1062,6 +1062,20 @@ bool vm_ui_keep_awake(void)
     }
 }
 
+bool vm_ui_alert_active(void)
+{
+    if (!s_ui.popup) return false;
+    switch (s_ui.popup_mode) {
+    case POPUP_FALL_ASK:
+    case POPUP_FALL_SENT:
+    case POPUP_REMINDER:
+    case POPUP_IDLE_CHECK:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void vm_ui_go_home(void)
 {
     s_ui.confirm_start = s_ui.confirm_stop = false;

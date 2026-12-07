@@ -28,5 +28,9 @@ void vm_ui_refresh(const vm_state_t *s, const vm_activity_summary_t *act, int64_
 // WiFi setup, "¿Sigues...?"). Notices and confirmations follow the normal timeout.
 bool vm_ui_keep_awake(void);
 
+// True while an alert that needs full brightness is shown (fall question or
+// notice, reminder, "¿Sigues...?").
+bool vm_ui_alert_active(void);
+
 // Back to the face page, closing any open confirmation (call on screen sleep)
 void vm_ui_go_home(void);

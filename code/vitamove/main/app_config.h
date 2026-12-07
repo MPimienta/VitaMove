@@ -13,6 +13,12 @@
 #define LCD_H_RES           240
 #define LCD_V_RES           240
 #define DISPLAY_TIMEOUT_MS  15000   // elderly users read more slowly
+// Screen power saving (display.c): the backlight dims before switching off,
+// so the user can tell it is about to go dark (a touch brings it back)
+#define DISPLAY_DIM_AFTER_MS        10000
+#define DISPLAY_BRIGHTNESS_PCT      70      // normal
+#define DISPLAY_ALERT_BRIGHTNESS_PCT 100    // falls, reminders, "¿Sigues?"
+#define DISPLAY_DIM_BRIGHTNESS_PCT  20
 
 // ThingsBoard (MQTT)
 #define THINGSBOARD_URI         "mqtt://eu.thingsboard.cloud"
