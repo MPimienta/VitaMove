@@ -34,8 +34,31 @@
 
 #define OTA_CHECK_PERIOD_MS     (6U * 60U * 60U * 1000U)   // every 6 horas
 
-#define ACCEL_READ_PERIOD_MS        100     // BMA423 period
-#define ACCEL_LOG_EVERY_N_SAMPLES   10
+// Accelerometer (BMA423, 100 Hz internally). 50 readings/s so short impacts
+// are not missed; ±8 g so a fall's impact is not clipped (at ±2 g it was).
+#define ACCEL_READ_PERIOD_MS        20      // 50 Hz
+#define ACCEL_RANGE_G               8       // 2, 4, 8 or 16
+#define ACCEL_LSB_PER_G             (2048.0f / ACCEL_RANGE_G)   // 12-bit data
+#define ACCEL_LOG_EVERY_N_SAMPLES   50      // debug log once per second
+
+// Fall detection (fall_detect.c). The thresholds are grouped in three presets
+// (table at the top of fall_detect.c):
+//   1 = LOW     fewer false alarms, may miss soft falls
+//   2 = MEDIUM  default
+//   3 = HIGH    catches more, more false alarms (close to the first version)
+#define FALL_SENSITIVITY            2
+// Sensor axis that runs along the forearm (0 = X, 1 = Y; -1 disables the
+// "arm hanging down" check). Check it: arm hanging relaxed by your side, the
+// telemetry value of that axis (accel_x or accel_y) must be close to ±256.
+#define FALL_FOREARM_AXIS           1
+#define FALL_ARM_DOWN_DEG           25.0f   // forearm this close to vertical = hanging
+#define FALL_SETTLE_MS              1500    // ignored after the impact (bounces)
+#define FALL_LOG_CANDIDATES         1       // log every candidate (for tuning)
+
+// Fall alert (fall_alert.c)
+#define FALL_ASK_MS                 60000   // "¿Te has caído?" before sending help
+#define FALL_ASK_VIBE_EVERY_MS      5000    // vibration burst while asking
+#define FALL_COOLDOWN_MS            20000   // after "Estoy bien", ignore new detections
 
 // Activity windows (activity.c): readings summarised every ACTIVITY_WINDOW_MS
 // and sent in batches with their own timestamp.

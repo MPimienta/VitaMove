@@ -40,7 +40,7 @@ typedef struct {
 // Call once before the tasks start. Returns false if there is no memory.
 bool     activity_init(void);
 
-// Accelerometer task: one raw BMA423 reading (±2 g, 1024 LSB/g) and the
+// Accelerometer task: one raw BMA423 reading (ACCEL_LSB_PER_G counts per g) and the
 // esp_timer time of the reading in ms.
 void     activity_add_sample(int16_t x, int16_t y, int16_t z, int64_t now_ms);
 

@@ -3,6 +3,8 @@
 #include "activity_catalog.h"
 #include "activity_session.h"
 #include "reminders.h"
+#include "fall_alert.h"
+#include "steps.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -26,15 +28,21 @@
 #define COL_BTN_RED         0xDA3633
 #define COL_BTN_GREEN       0x238636
 #define COL_BTN_GREY        0x30363D
+#define BTN_H_FALL          56      // two stacked buttons in the fall pop-up
 
 #define CLOCK_Y             34
 #define DATE_Y              98
 #define CARD_W              220
 #define CARD_H              86
+#define CARD_COL_W          96      // two columns: steps | active time
+#define CARD_VALUE_Y        18
+#define CARD_BAR_Y          54
 #define BAR_SEGMENTS        4
 #define BAR_SEG_W           45
 #define BAR_SEG_GAP         6
 #define BAR_SEG_H           10
+#define STEPS_BAR_W         (BAR_SEGMENTS * BAR_SEG_W + (BAR_SEGMENTS - 1) * BAR_SEG_GAP)
+#define ICON_WALK           "\xEF\x95\x94"   // U+F554, also the "walk" activity icon
 
 #define POPUP_SIZE          220     // 84 % of the screen area
 #define POPUP_PAD           10
@@ -75,11 +83,14 @@ static const char *const NIVELES[] = { "En reposo", "Actividad ligera",
 // Pop-ups, highest priority first
 typedef enum {
     POPUP_NONE = 0,
-    POPUP_REMINDER,         // RTC reminder
+    POPUP_FALL_ASK,         // "¿Te has caído?" + countdown
+    POPUP_FALL_SENT,        // help notice sent / being sent
+    POPUP_REMINDER,         // caregiver reminder
     POPUP_WIFI_SETUP,       // setup mode instructions (can be hidden)
     POPUP_IDLE_CHECK,       // "¿Sigues...?"
     POPUP_SESSION_ENDED,    // ended by itself (max time / no answer)
     POPUP_GOAL,             // goal reached
+    POPUP_STEPS_GOAL,       // daily step goal reached
     POPUP_CONFIRM_STOP,
     POPUP_CONFIRM_START,
 } popup_mode_t;
@@ -88,6 +99,7 @@ typedef enum {
 typedef enum {
     ACT_REMINDER_OK = 1, ACT_WIFI_HIDE, ACT_START_YES, ACT_START_NO,
     ACT_STOP_YES, ACT_STOP_NO, ACT_IDLE_CONTINUE, ACT_IDLE_STOP, ACT_GOAL_OK, ACT_ENDED_OK,
+    ACT_FALL_OK, ACT_FALL_HELP, ACT_FALL_SENT_OK, ACT_STEPS_GOAL_OK,
 } ui_action_t;
 
 typedef struct {
@@ -98,7 +110,8 @@ typedef struct {
     // Face
     lv_obj_t *lbl_wifi, *lbl_gps, *lbl_bat, *lbl_debug;
     lv_obj_t *lbl_time, *lbl_date;
-    lv_obj_t *card, *lbl_act_title, *lbl_act_value, *bar[BAR_SEGMENTS], *lbl_act_now;
+    lv_obj_t *card, *lbl_act_title, *lbl_act_value, *bar[BAR_SEGMENTS];
+    lv_obj_t *lbl_steps_title, *lbl_steps_value, *steps_bar;
 
     // Activity page: picker
     lv_obj_t *pick, *list;
@@ -123,6 +136,10 @@ typedef struct {
     // Reminder on screen
     uint32_t          reminder_seq;
     int64_t           reminder_fired_ms;
+
+    // Fall pop-ups
+    lv_obj_t         *fall_count_lbl;   // countdown line, updated every refresh
+    int64_t           fall_since_ms;
 
     // Last inputs, to redraw at once after a tap
     vm_state_t            last_state;
@@ -234,6 +251,14 @@ static void fmt_duration(char *buf, size_t len, uint32_t seconds)
     else          snprintf(buf, len, "%uh %02um", min / 60, min % 60);
 }
 
+// 12345 -> "12.345" (Spanish thousands separator)
+static void fmt_steps(char *buf, size_t len, uint32_t n)
+{
+    if (n >= 1000000) snprintf(buf, len, "%u.%03u.%03u", (unsigned)(n / 1000000), (unsigned)(n / 1000 % 1000), (unsigned)(n % 1000));
+    else if (n >= 1000) snprintf(buf, len, "%u.%03u", (unsigned)(n / 1000), (unsigned)(n % 1000));
+    else snprintf(buf, len, "%u", (unsigned)n);
+}
+
 // ============================================================================
 // POP-UP: dimmed overlay + centred box. Built from parts; rebuilt only when
 // its content changes. Deleted asynchronously: it may be closed from one of
@@ -340,6 +365,41 @@ static void build_reminder(const vm_reminder_active_t *r)
     make_button(box, "ENTENDIDO", &vm_font_text_24, COL_BTN_RED, LV_PCT(100), BTN_H_BIG, ACT_REMINDER_OK);
 }
 
+static void fall_countdown_text(char *buf, size_t len, int seconds)
+{
+    snprintf(buf, len, "Se pedirá ayuda en %d s", seconds);
+}
+
+static void build_fall_ask(const vm_fall_status_t *f)
+{
+    lv_obj_t *box = popup_open(COL_ALARM_BG, COL_RED, LV_FLEX_ALIGN_SPACE_BETWEEN);
+    char buf[48];
+    popup_label(box, &vm_font_text_24, COL_TEXT, "¿Te has caído?");
+    fall_countdown_text(buf, sizeof(buf), f->seconds_left);
+    s_ui.fall_count_lbl = popup_label(box, &vm_font_text_16, COL_AMBER, buf);
+    make_button(box, "Estoy bien", &vm_font_text_24, COL_BTN_GREEN, LV_PCT(100), BTN_H_FALL, ACT_FALL_OK);
+    make_button(box, "Pedir ayuda", &vm_font_text_24, COL_BTN_RED, LV_PCT(100), BTN_H_FALL, ACT_FALL_HELP);
+}
+
+// 0 = delivered, 1 = sending, 2 = no connection
+static int fall_sent_status(const vm_fall_status_t *f, const vm_state_t *s)
+{
+    if (f->help_delivered) return 0;
+    return s->wifi_connected ? 1 : 2;
+}
+
+static void build_fall_sent(const vm_fall_status_t *f, const vm_state_t *s)
+{
+    int st = fall_sent_status(f, s);
+    lv_obj_t *box = popup_open(COL_ALARM_BG, st == 0 ? COL_GREEN : COL_AMBER, LV_FLEX_ALIGN_START);
+    popup_label(box, &vm_font_text_16, st == 0 ? COL_GREEN : COL_AMBER, LV_SYMBOL_BELL " Aviso de ayuda");
+    const char *txt = st == 0 ? "Aviso enviado. Tu cuidador ya está avisado."
+                    : st == 1 ? "Enviando el aviso de ayuda..."
+                    :           "Sin conexión. El aviso se enviará en cuanto haya WiFi.";
+    popup_body_fitted(box, txt);
+    make_button(box, "Vale", &vm_font_text_24, COL_BTN_GREY, LV_PCT(100), BTN_H_PAIR, ACT_FALL_SENT_OK);
+}
+
 static void build_wifi_setup(const vm_state_t *s)
 {
     lv_obj_t *box = popup_open(COL_SETUP_BG, COL_AMBER, LV_FLEX_ALIGN_SPACE_EVENLY);
@@ -391,6 +451,19 @@ static void build_goal(const vm_session_info_t *ss)
     make_button(box, "Vale", &vm_font_text_24, COL_BTN_GREEN, LV_PCT(100), BTN_H_PAIR, ACT_GOAL_OK);
 }
 
+static void build_steps_goal(const vm_steps_info_t *st)
+{
+    lv_obj_t *box = popup_open(COL_INFO_BG, COL_GREEN, LV_FLEX_ALIGN_START);
+    char buf[32], line[48];
+    popup_label(box, &vm_font_text_16, COL_GREEN, "¡Objetivo de pasos!");
+    popup_label(box, &vm_font_icons_28, COL_GREEN, ICON_WALK);
+    fmt_steps(buf, sizeof(buf), st->goal);
+    snprintf(line, sizeof(line), "%s pasos", buf);
+    popup_body(box, line, 8);
+    popup_label(box, &vm_font_text_16, COL_TEXT_SOFT, "¡Muy bien!");
+    make_button(box, "Vale", &vm_font_text_24, COL_BTN_GREEN, LV_PCT(100), BTN_H_PAIR, ACT_STEPS_GOAL_OK);
+}
+
 static void build_confirm(const vm_activity_def_t *d, bool start)
 {
     lv_obj_t *box = popup_open(COL_INFO_BG, start ? COL_GREEN : COL_RED, LV_FLEX_ALIGN_START);
@@ -402,23 +475,30 @@ static void build_confirm(const vm_activity_def_t *d, bool start)
     else       popup_yes_no(box, COL_BTN_RED, ACT_STOP_YES, ACT_STOP_NO);
 }
 
-static void popup_update(const vm_state_t *s, const vm_session_info_t *ss, const vm_reminder_active_t *rem)
+static void popup_update(const vm_state_t *s, const vm_session_info_t *ss, const vm_reminder_active_t *rem,
+                         const vm_fall_status_t *fall, const vm_steps_info_t *st, bool steps_popup)
 {
     if (!s->wifi_setup_active) s_ui.wifi_hidden = false;     // next setup shows again
     if (!ss->active) s_ui.confirm_stop = false;
     if (ss->active) s_ui.confirm_start = false;
 
-    popup_mode_t mode = rem->active                                ? POPUP_REMINDER
+    popup_mode_t mode = fall->state == VM_FALL_ASKING              ? POPUP_FALL_ASK
+                      : fall->state == VM_FALL_HELP_SENT           ? POPUP_FALL_SENT
+                      : rem->active                                ? POPUP_REMINDER
                       : (s->wifi_setup_active && !s_ui.wifi_hidden) ? POPUP_WIFI_SETUP
                       : (ss->active && ss->idle_prompt)            ? POPUP_IDLE_CHECK
                       : ss->end_notice                             ? POPUP_SESSION_ENDED
                       : (ss->active && ss->goal_notice)            ? POPUP_GOAL
+                      : steps_popup                                ? POPUP_STEPS_GOAL
                       : s_ui.confirm_stop                          ? POPUP_CONFIRM_STOP
                       : s_ui.confirm_start                         ? POPUP_CONFIRM_START
                       : POPUP_NONE;
 
     char key[sizeof(s_ui.popup_key)];
     switch (mode) {
+    case POPUP_FALL_ASK:      snprintf(key, sizeof(key), "F%08lx", (unsigned long)fall->alert_id); break;
+    case POPUP_FALL_SENT:
+        snprintf(key, sizeof(key), "H%08lx|%d", (unsigned long)fall->alert_id, fall_sent_status(fall, s)); break;
     case POPUP_REMINDER:
         snprintf(key, sizeof(key), "R%lu|%u", (unsigned long)rem->seq, (unsigned)rem->pending); break;
     case POPUP_WIFI_SETUP:
@@ -426,21 +506,34 @@ static void popup_update(const vm_state_t *s, const vm_session_info_t *ss, const
     case POPUP_IDLE_CHECK:    snprintf(key, sizeof(key), "I%08lx", (unsigned long)ss->id); break;
     case POPUP_SESSION_ENDED: snprintf(key, sizeof(key), "E%s%u", ss->end_name, (unsigned)ss->end_reason); break;
     case POPUP_GOAL:          snprintf(key, sizeof(key), "G%08lx", (unsigned long)ss->id); break;
+    case POPUP_STEPS_GOAL:    snprintf(key, sizeof(key), "P%lu", (unsigned long)st->goal); break;
     case POPUP_CONFIRM_STOP:  snprintf(key, sizeof(key), "S%08lx", (unsigned long)ss->id); break;
     case POPUP_CONFIRM_START: snprintf(key, sizeof(key), "C%s", s_ui.confirm_def.id); break;
     default:                  key[0] = '\0'; break;
     }
     s_ui.reminder_seq = rem->active ? rem->seq : 0;
     s_ui.reminder_fired_ms = rem->fired_ms;
-    if (mode == s_ui.popup_mode && strcmp(key, s_ui.popup_key) == 0) return;
+    s_ui.fall_since_ms = fall->since_ms;
+    if (mode == s_ui.popup_mode && strcmp(key, s_ui.popup_key) == 0) {
+        if (mode == POPUP_FALL_ASK && s_ui.fall_count_lbl) {
+            char buf[48];
+            fall_countdown_text(buf, sizeof(buf), fall->seconds_left);
+            set_text(s_ui.fall_count_lbl, buf);
+        }
+        return;
+    }
 
     popup_close();
+    s_ui.fall_count_lbl = NULL;
     switch (mode) {
+    case POPUP_FALL_ASK:      build_fall_ask(fall); break;
+    case POPUP_FALL_SENT:     build_fall_sent(fall, s); break;
     case POPUP_REMINDER:      build_reminder(rem); break;
     case POPUP_WIFI_SETUP:    build_wifi_setup(s); break;
     case POPUP_IDLE_CHECK:    build_idle_check(ss); break;
     case POPUP_SESSION_ENDED: build_session_ended(ss); break;
     case POPUP_GOAL:          build_goal(ss); break;
+    case POPUP_STEPS_GOAL:    build_steps_goal(st); break;
     case POPUP_CONFIRM_STOP:  build_confirm(&ss->def, false); break;
     case POPUP_CONFIRM_START: build_confirm(&s_ui.confirm_def, true); break;
     default: break;
@@ -471,6 +564,10 @@ static void action_event_cb(lv_event_t *e)
     case ACT_IDLE_STOP:     activity_session_answer_idle(false, now); break;
     case ACT_GOAL_OK:       activity_session_ack_goal(); break;
     case ACT_ENDED_OK:      activity_session_ack_end(); break;
+    case ACT_FALL_OK:       fall_alert_answer_ok(now); break;
+    case ACT_FALL_HELP:     fall_alert_request_help(now); break;
+    case ACT_FALL_SENT_OK:  fall_alert_ack(); break;
+    case ACT_STEPS_GOAL_OK: steps_goal_popup_ack(); break;
     }
     if (s_ui.popup) lv_obj_add_flag(s_ui.popup, LV_OBJ_FLAG_HIDDEN);  // instant feedback
     ui_redraw();
@@ -715,13 +812,34 @@ static void create_face(lv_obj_t *tile)
     lv_obj_clear_flag(s_ui.card, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(s_ui.card, card_event_cb, LV_EVENT_CLICKED, NULL);
 
-    s_ui.lbl_act_title = make_label(s_ui.card, &vm_font_text_16, COL_MUTED, "Activo hoy");
+    // Left column: steps today
+    s_ui.lbl_steps_title = make_label(s_ui.card, &vm_font_text_16, COL_MUTED, "Pasos");
+    lv_obj_align(s_ui.lbl_steps_title, LV_ALIGN_TOP_LEFT, 0, 0);
+    s_ui.lbl_steps_value = make_label(s_ui.card, &vm_font_text_24, COL_BLUE, "--");
+    lv_obj_align(s_ui.lbl_steps_value, LV_ALIGN_TOP_LEFT, 0, CARD_VALUE_Y);
+
+    // Right column: active time today, or the running activity
+    s_ui.lbl_act_title = make_label(s_ui.card, &vm_font_text_16, COL_MUTED, "Activo");
     lv_label_set_long_mode(s_ui.lbl_act_title, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(s_ui.lbl_act_title, 104);
-    lv_obj_align(s_ui.lbl_act_title, LV_ALIGN_TOP_LEFT, 0, 6);
+    lv_obj_set_width(s_ui.lbl_act_title, CARD_COL_W);
+    lv_obj_set_style_text_align(s_ui.lbl_act_title, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_align(s_ui.lbl_act_title, LV_ALIGN_TOP_RIGHT, 0, 0);
 
     s_ui.lbl_act_value = make_label(s_ui.card, &vm_font_text_24, COL_GREEN, "0 min");
-    lv_obj_align(s_ui.lbl_act_value, LV_ALIGN_TOP_RIGHT, 0, 0);
+    lv_obj_align(s_ui.lbl_act_value, LV_ALIGN_TOP_RIGHT, 0, CARD_VALUE_Y);
+
+    // Bottom: progress to the step goal, or (no goal) the live movement level
+    s_ui.steps_bar = lv_bar_create(s_ui.card);
+    lv_obj_set_size(s_ui.steps_bar, STEPS_BAR_W, BAR_SEG_H);
+    lv_obj_align(s_ui.steps_bar, LV_ALIGN_TOP_LEFT, 0, CARD_BAR_Y);
+    lv_bar_set_range(s_ui.steps_bar, 0, 1000);
+    lv_obj_set_style_radius(s_ui.steps_bar, 3, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_ui.steps_bar, 3, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_ui.steps_bar, lv_color_hex(COL_CARD_BORDER), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_ui.steps_bar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_ui.steps_bar, lv_color_hex(COL_BLUE), LV_PART_INDICATOR);
+    lv_obj_clear_flag(s_ui.steps_bar, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_ui.steps_bar, LV_OBJ_FLAG_HIDDEN);
 
     for (int i = 0; i < BAR_SEGMENTS; i++) {
         lv_obj_t *seg = lv_obj_create(s_ui.card);
@@ -730,13 +848,10 @@ static void create_face(lv_obj_t *tile)
         lv_obj_set_style_radius(seg, 3, 0);
         lv_obj_set_style_bg_opa(seg, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(seg, lv_color_hex(COL_CARD_BORDER), 0);
-        lv_obj_align(seg, LV_ALIGN_TOP_LEFT, i * (BAR_SEG_W + BAR_SEG_GAP), 34);
+        lv_obj_align(seg, LV_ALIGN_TOP_LEFT, i * (BAR_SEG_W + BAR_SEG_GAP), CARD_BAR_Y);
         lv_obj_clear_flag(seg, LV_OBJ_FLAG_CLICKABLE);
         s_ui.bar[i] = seg;
     }
-
-    s_ui.lbl_act_now = make_label(s_ui.card, &vm_font_text_16, COL_MUTED, "Midiendo actividad...");
-    lv_obj_align(s_ui.lbl_act_now, LV_ALIGN_BOTTOM_LEFT, 0, 0);
 }
 
 static void refresh_top_bar(const vm_state_t *s)
@@ -799,9 +914,20 @@ static void refresh_clock(const vm_state_t *s)
     set_text(s_ui.lbl_date, buf);
 }
 
-static void refresh_card(const vm_activity_summary_t *a, const vm_session_info_t *ss, int64_t now_ms)
+static void refresh_card(const vm_activity_summary_t *a, const vm_session_info_t *ss,
+                         const vm_steps_info_t *st, int64_t now_ms)
 {
     char buf[24];
+
+    // Steps (blue; green once the goal is reached)
+    if (st->available || st->today > 0) {
+        fmt_steps(buf, sizeof(buf), st->today);
+        set_text(s_ui.lbl_steps_value, buf);
+    } else {
+        set_text(s_ui.lbl_steps_value, "--");
+    }
+    set_text_color(s_ui.lbl_steps_value, st->goal_reached ? COL_GREEN : COL_BLUE);
+
     if (ss->active) {
         // Running activity: its name and elapsed time, in its colour
         set_text(s_ui.lbl_act_title, ss->def.name);
@@ -811,7 +937,7 @@ static void refresh_card(const vm_activity_summary_t *a, const vm_session_info_t
         set_text_color(s_ui.lbl_act_value, ss->def.color);
         set_border_color(s_ui.card, ss->def.color);
     } else {
-        set_text(s_ui.lbl_act_title, "Activo hoy");
+        set_text(s_ui.lbl_act_title, "Activo");
         set_text_color(s_ui.lbl_act_title, COL_MUTED);
         fmt_duration(buf, sizeof(buf), a->active_s_today);
         set_text(s_ui.lbl_act_value, buf);
@@ -819,23 +945,28 @@ static void refresh_card(const vm_activity_summary_t *a, const vm_session_info_t
         set_border_color(s_ui.card, COL_CARD_BORDER);
     }
 
-    bool have  = a->last_window_ms > 0;
-    bool fresh = have && now_ms - a->last_window_ms <= ACT_STALE_MS;
-    uint8_t level = a->last_level > 3 ? 3 : a->last_level;
+    // Bottom bar: step goal progress if there is a goal...
+    bool goal_bar = st->goal > 0;
+    set_hidden(s_ui.steps_bar, !goal_bar);
+    for (int i = 0; i < BAR_SEGMENTS; i++) set_hidden(s_ui.bar[i], goal_bar);
+    if (goal_bar) {
+        uint32_t permille = st->today >= st->goal ? 1000 : (uint32_t)((uint64_t)st->today * 1000 / st->goal);
+        if (lv_bar_get_value(s_ui.steps_bar) != (int32_t)permille) lv_bar_set_value(s_ui.steps_bar, permille, LV_ANIM_OFF);
+        lv_color_t c = lv_color_hex(st->goal_reached ? COL_GREEN : COL_BLUE);
+        if (lv_color_to32(lv_obj_get_style_bg_color(s_ui.steps_bar, LV_PART_INDICATOR)) != lv_color_to32(c)) {
+            lv_obj_set_style_bg_color(s_ui.steps_bar, c, LV_PART_INDICATOR);
+        }
+        return;
+    }
 
-    // Segments lit = level + 1 (resting shows one grey segment); all off without data
+    // ...otherwise the live movement level: segments lit = level + 1
+    // (resting shows one grey segment); all off without recent data
+    bool fresh = a->last_window_ms > 0 && now_ms - a->last_window_ms <= ACT_STALE_MS;
+    uint8_t level = a->last_level > 3 ? 3 : a->last_level;
     int lit = fresh ? level + 1 : 0;
     uint32_t on_col = (level == 0) ? COL_MUTED : COL_GREEN;
     for (int i = 0; i < BAR_SEGMENTS; i++) {
         set_bg_color(s_ui.bar[i], i < lit ? on_col : COL_CARD_BORDER);
-    }
-
-    if (fresh) {
-        set_text(s_ui.lbl_act_now, NIVELES[level]);
-        set_text_color(s_ui.lbl_act_now, level == 0 ? COL_MUTED : COL_GREEN);
-    } else {
-        set_text(s_ui.lbl_act_now, have ? "Sin datos del sensor" : "Midiendo actividad...");
-        set_text_color(s_ui.lbl_act_now, COL_MUTED);
     }
 }
 
@@ -883,13 +1014,17 @@ static void refresh_all(const vm_state_t *s, const vm_activity_summary_t *act, i
     activity_session_get(&ss, now_ms);
     vm_reminder_active_t rem;
     reminders_get_active(&rem);
+    vm_fall_status_t fall;
+    fall_alert_get(&fall, now_ms);
+    vm_steps_info_t st;
+    steps_get(&st);
 
     refresh_top_bar(s);
     refresh_clock(s);
-    refresh_card(act, &ss, now_ms);
+    refresh_card(act, &ss, &st, now_ms);
     refresh_activity_page(&ss, act, now_ms);
     update_dots();
-    popup_update(s, &ss, &rem);
+    popup_update(s, &ss, &rem, &fall, &st, steps_goal_popup_pending());
 }
 
 void vm_ui_refresh(const vm_state_t *s, const vm_activity_summary_t *act, int64_t now_ms)
@@ -911,6 +1046,10 @@ bool vm_ui_keep_awake(void)
 {
     if (!s_ui.popup) return false;
     switch (s_ui.popup_mode) {
+    case POPUP_FALL_ASK:
+        return true;
+    case POPUP_FALL_SENT:
+        return s_ui.last_now_ms - s_ui.fall_since_ms < VM_REMINDER_AWAKE_MS;
     case POPUP_REMINDER:
         // On for the first minutes (while it vibrates); after that the normal
         // timeout applies and the reminder is still there on the next wake-up

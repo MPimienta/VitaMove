@@ -17,6 +17,7 @@
 #define WIFI_CONNECTED_BIT  BIT0
 #define MQTT_CONNECTED_BIT  BIT1
 #define DISPLAY_WAKE_BIT    BIT2
+#define TELEMETRY_URGENT_BIT BIT3       // send the fall help notice now
 extern EventGroupHandle_t g_events;
 
 // Shared state among tasks (protected by mutex)

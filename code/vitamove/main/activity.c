@@ -23,7 +23,7 @@ static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 #define LOGW(...)
 #endif
 
-#define ACCEL_LSB_PER_G   1024.0f   // BMA423 at ±2 g
+// ACCEL_LSB_PER_G comes from app_config.h (depends on ACCEL_RANGE_G)
 
 // A window needs at least this share of the expected readings, otherwise it
 // is discarded (task stalled, sensor failing...).

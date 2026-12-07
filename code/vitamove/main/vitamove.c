@@ -27,10 +27,18 @@
 #include "activity_catalog.h"
 #include "activity_session.h"
 #include "reminders.h"
+#include "fall_alert.h"
+#include "steps.h"
 #include "rtc.h"
 #include "display.h"
 
 static const char *TAG = "VitaMove_Main";
+
+// Fall help notice: wake the telemetry task so it is sent at once
+static void fall_urgent_notify(void)
+{
+    if (g_events) xEventGroupSetBits(g_events, TELEMETRY_URGENT_BIT);
+}
 
 // ============================================================================
 // TODO: TAREAS PENDIENTES (esqueletos)
@@ -78,6 +86,12 @@ void app_main(void)
 
     // --- Reminders set by the caregiver (saved list) ---
     reminders_init();
+
+    // --- Fall alert (detection runs in the accelerometer task) ---
+    fall_alert_init(fall_urgent_notify);
+
+    // --- Daily steps (saved total and goal; the sensor counts by itself) ---
+    steps_init();
 
     // --- Pila de red ---
     ESP_ERROR_CHECK(esp_netif_init());
@@ -143,7 +157,7 @@ void app_main(void)
     // --- Tasks ---
     xTaskCreate(task_power_management, "Power_Task", 4096, NULL, 6, NULL);
     xTaskCreate(task_display, "Display_Task", 6144, NULL, 5, NULL);   // more UI than before
-    xTaskCreate(task_accelerometer, "Accel_Task", 4096, NULL, 5, NULL);
+    xTaskCreate(task_accelerometer, "Accel_Task", 6144, NULL, 5, NULL);   // + steps (NVS, localtime)
     xTaskCreate(task_microphone, "Mic_Task", 4096, NULL, 5, NULL);
     xTaskCreate(task_rtc, "RTC_Task", 4096, NULL, 5, NULL);
     xTaskCreate(task_telemetry, "Telemetry_Task", 8192, NULL, 4, NULL);

@@ -7,6 +7,8 @@
 #include "activity_session.h"
 #include "hw_init.h"
 #include "reminders.h"
+#include "fall_alert.h"
+#include "steps.h"
 #include "vibration.h"
 
 #include <stdio.h>
@@ -73,6 +75,15 @@ static const char *TAG = "VitaMove_Display";
 #define IDLE_VIBE_OFF_MS        250
 #define AUTOSTOP_VIBE_ON_MS     800     // ended by itself: one long pulse
 
+// Fall alert: strong bursts while asking (every FALL_ASK_VIBE_EVERY_MS), and a
+// different pattern when the help notice goes out
+#define FALL_VIBE_PULSES        4
+#define FALL_VIBE_ON_MS         500
+#define FALL_VIBE_OFF_MS        200
+#define FALL_SENT_VIBE_PULSES   2
+#define FALL_SENT_VIBE_ON_MS    900
+#define FALL_SENT_VIBE_OFF_MS   300
+
 static esp_lcd_panel_handle_t s_lcd_panel = NULL;
 static bool s_display_awake = false;
 
@@ -124,6 +135,29 @@ static bool reminders_update(void)
     return due;
 }
 
+// Fall alert countdown and vibration. Returns true if the screen should wake.
+static bool fall_update(void)
+{
+    static uint8_t last_state = VM_FALL_IDLE;
+    int64_t now = esp_timer_get_time() / 1000;
+    uint32_t ev = fall_alert_tick(now);
+
+    if (ev & VM_FALL_EV_HELP_SENT) {
+        vibration_pattern(FALL_SENT_VIBE_PULSES, FALL_SENT_VIBE_ON_MS, FALL_SENT_VIBE_OFF_MS);
+    } else if (ev & VM_FALL_EV_ASK_PULSE) {
+        vibration_pattern(FALL_VIBE_PULSES, FALL_VIBE_ON_MS, FALL_VIBE_OFF_MS);
+    }
+
+    vm_fall_status_t f;
+    fall_alert_get(&f, now);
+    bool changed = f.state != last_state;
+    if (changed && last_state == VM_FALL_ASKING && f.state == VM_FALL_IDLE) {
+        vibration_stop();                       // "Estoy bien"
+    }
+    last_state = f.state;
+    return ev != 0 || (changed && f.state != VM_FALL_IDLE);
+}
+
 // Session goal / idle check / max time. Runs every loop, screen on or off.
 // Returns true if the screen should wake to show a notice.
 static bool session_update(void)
@@ -140,6 +174,18 @@ static bool session_update(void)
         vibration_pattern(GOAL_VIBE_PULSES, GOAL_VIBE_ON_MS, GOAL_VIBE_OFF_MS);
     }
     return ev != 0;
+}
+
+// Daily step goal reached (once per day): same vibration as a session goal.
+// Returns true if the screen should wake to show it.
+static bool steps_notice_update(void)
+{
+    static bool last;
+    bool now = steps_goal_popup_pending();
+    bool rising = now && !last;
+    last = now;
+    if (rising) vibration_pattern(GOAL_VIBE_PULSES, GOAL_VIBE_ON_MS, GOAL_VIBE_OFF_MS);
+    return rising;
 }
 
 #if VM_TOUCH_DEBUG
@@ -283,9 +329,11 @@ void task_display(void *pvParameters)
         EventBits_t ev = xEventGroupClearBits(g_events, DISPLAY_WAKE_BIT);
         bool external_wake = (ev & DISPLAY_WAKE_BIT) != 0;
 
-        // Reminders and session checks run whether the screen is on or off
+        // Falls, reminders and session checks run whether the screen is on or off
+        if (fall_update()) external_wake = true;
         if (reminders_update()) external_wake = true;
         if (session_update()) external_wake = true;
+        if (steps_notice_update()) external_wake = true;
 
         if (lvgl_port_lock(50)) {
             uint32_t inactive_ms = lv_disp_get_inactive_time(disp);

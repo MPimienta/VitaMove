@@ -22,6 +22,8 @@
 #include "activity_session.h"
 #include "activity_catalog.h"
 #include "reminders.h"
+#include "fall_alert.h"
+#include "steps.h"
 
 static const char *TAG = "VitaMove_Telemetry";
 
@@ -30,6 +32,10 @@ static const char *TAG = "VitaMove_Telemetry";
 #define MIN_VALID_EPOCH_S       1704067200   // 2024-01-01: older = clock not set
 #define SESSION_EVENTS_MAX      8            // per MQTT message
 #define REMINDER_EVENTS_MAX     8            // per MQTT message
+#define FALL_EVENTS_MAX         8            // per MQTT message
+#define STEP_DAYS_MAX           7            // per MQTT message
+#define FALL_RESEND_MS          10000        // no confirmation from ThingsBoard -> send again
+#define URGENT_POLL_MS          2000         // fall events are checked this often between cycles
 
 // ThingsBoard shared attributes: settings the caregiver edits on the device
 // (Device > Attributes > Shared attributes). The watch subscribes to changes
@@ -37,9 +43,10 @@ static const char *TAG = "VitaMove_Telemetry";
 #define ATTR_TOPIC              "v1/devices/me/attributes"
 #define ATTR_RESPONSE_TOPIC     "v1/devices/me/attributes/response/+"
 #define ATTR_REQUEST_TOPIC      "v1/devices/me/attributes/request/1"
-#define ATTR_REQUEST_JSON       "{\"sharedKeys\":\"reminders,activities\"}"
+#define ATTR_REQUEST_JSON       "{\"sharedKeys\":\"reminders,activities,step_goal\"}"
 #define ATTR_KEY_REMINDERS      "reminders"
 #define ATTR_KEY_ACTIVITIES     "activities"
+#define ATTR_KEY_STEP_GOAL      "step_goal"
 #define MQTT_IN_BUFFER_SIZE     6144         // largest settings message accepted
 
 // ============================================================================
@@ -68,14 +75,37 @@ static const char *TAG = "VitaMove_Telemetry";
 //    "reminder_text", "reminder_time" ("HH:MM"), "reminder_dynamic",
 //    and for acknowledged/missed "reminder_delay_s"}
 //
+// Falls (fall_alert.c), sent AT ONCE (not on the 30 s cycle) and only
+// considered delivered when ThingsBoard acknowledges them (MQTT QoS 1, PUBACK);
+// otherwise sent again every 10 s:
+//   {"fall_event":"detected"|"cancelled"|"help_requested", "fall_alert_id",
+//    "fall_impact_g", "fall_free_fall", "fall_orientation_change_deg",
+//    and for cancelled/help_requested "fall_delay_s",
+//    and for help_requested "fall_help_reason" ("user" | "no_response")}
+// ThingsBoard side (later): a rule on fall_event == "help_requested" sends the
+// Telegram alarm; fall_alert_id identifies duplicates after a resend.
+//
+// Steps (steps.c): "steps_today" with every status (and "step_goal" if set);
+// each finished day once, timestamped when it closed (local midnight):
+//   {"steps_day":"YYYY-MM-DD", "steps_day_total", "steps_day_goal"}
+//
 // Incoming: shared attributes "reminders" and "activities" (JSON arrays, see
-// reminders.h and activity_catalog.h). Deleting the attribute in ThingsBoard
-// removes all reminders / restores the built-in activity list.
+// reminders.h and activity_catalog.h) and "step_goal" (number, 0 = none).
+// Deleting the attribute in ThingsBoard removes all reminders / restores the
+// built-in activity list / removes the step goal.
 // ============================================================================
 static esp_mqtt_client_handle_t s_mqtt = NULL;
 static vm_activity_window_t s_batch[TELEMETRY_BATCH_MAX];
 static vm_session_event_t s_events[SESSION_EVENTS_MAX];
 static vm_reminder_event_t s_rem_events[REMINDER_EVENTS_MAX];
+static vm_fall_event_t s_fall_events[FALL_EVENTS_MAX];
+static vm_steps_day_t s_step_days[STEP_DAYS_MAX];
+
+// Fall message waiting for ThingsBoard's acknowledgement (MQTT task <-> telemetry task)
+static portMUX_TYPE s_fall_lock = portMUX_INITIALIZER_UNLOCKED;
+static int      s_fall_msg_id = -1;         // -1 = none in flight
+static uint32_t s_fall_last_seq;            // events covered by that message
+static int64_t  s_fall_sent_ms;
 
 // ----------------------------------------------------------------------------
 // Incoming settings (shared attributes). Runs in the MQTT client task.
@@ -104,6 +134,22 @@ static void apply_setting(const char *key, const cJSON *value)
     free(json);
 }
 
+// "step_goal": number, or a string holding a number (the widget may save either)
+static void apply_step_goal(const cJSON *value)
+{
+    double g = -1;
+    if (cJSON_IsNumber(value)) {
+        g = value->valuedouble;
+    } else if (cJSON_IsString(value)) {
+        char *end = NULL;
+        g = strtod(value->valuestring, &end);
+        if (end == value->valuestring || *end != '\0') g = -1;
+    }
+    if (g < 0 || g != (double)(int64_t)g || !steps_set_goal((int64_t)g)) {
+        ESP_LOGW(TAG, "Atributo '%s' no válido (entero de 0 a %d).", ATTR_KEY_STEP_GOAL, VM_STEPS_GOAL_MAX);
+    }
+}
+
 // Attribute update: {"reminders":[...]} / {"deleted":["reminders"]}
 // Request response: {"shared":{"reminders":[...],"activities":[...]}}
 static void handle_attributes(const char *data, int len)
@@ -122,6 +168,8 @@ static void handle_attributes(const char *data, int len)
         const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, keys[i]);
         if (v) apply_setting(keys[i], v);
     }
+    const cJSON *goal = cJSON_GetObjectItemCaseSensitive(obj, ATTR_KEY_STEP_GOAL);
+    if (goal) apply_step_goal(goal);
 
     const cJSON *deleted = cJSON_GetObjectItemCaseSensitive(root, "deleted");
     const cJSON *d;
@@ -133,6 +181,9 @@ static void handle_attributes(const char *data, int len)
         } else if (strcmp(d->valuestring, ATTR_KEY_ACTIVITIES) == 0) {
             activity_catalog_reset_defaults();
             ESP_LOGI(TAG, "Lista de actividades restaurada por defecto.");
+        } else if (strcmp(d->valuestring, ATTR_KEY_STEP_GOAL) == 0) {
+            steps_set_goal(0);
+            ESP_LOGI(TAG, "Objetivo de pasos eliminado desde la plataforma.");
         }
     }
     cJSON_Delete(root);
@@ -188,9 +239,30 @@ static void mqtt_event_handler(void *args, esp_event_base_t base, int32_t event_
     case MQTT_EVENT_DATA:
         on_mqtt_data((esp_mqtt_event_handle_t)event_data);
         break;
+    case MQTT_EVENT_PUBLISHED: {
+        // ThingsBoard acknowledged a QoS 1 message: if it carried fall events,
+        // they are delivered (the screen then shows "Aviso enviado")
+        int id = ((esp_mqtt_event_handle_t)event_data)->msg_id;
+        uint32_t seq = 0;
+        portENTER_CRITICAL(&s_fall_lock);
+        if (s_fall_msg_id >= 0 && id == s_fall_msg_id) {
+            seq = s_fall_last_seq;
+            s_fall_msg_id = -1;
+        }
+        portEXIT_CRITICAL(&s_fall_lock);
+        if (seq) {
+            fall_alert_commit_events(seq);
+            ESP_LOGI(TAG, "Eventos de caída confirmados por ThingsBoard.");
+            xEventGroupSetBits(g_events, TELEMETRY_URGENT_BIT);   // more may be waiting
+        }
+        break;
+    }
     case MQTT_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "MQTT desconectado.");
         xEventGroupClearBits(g_events, MQTT_CONNECTED_BIT);
+        portENTER_CRITICAL(&s_fall_lock);
+        s_fall_msg_id = -1;                 // resend after reconnecting
+        portEXIT_CRITICAL(&s_fall_lock);
         break;
     case MQTT_EVENT_ERROR:
         ESP_LOGE(TAG, "MQTT error.");
@@ -268,6 +340,10 @@ static void add_status_values(cJSON *v)
         cJSON_AddBoolToObject(v, "charging", s.charging);
         cJSON_AddBoolToObject(v, "usb_connected", s.usb_connected);
     }
+    vm_steps_info_t st;
+    steps_get(&st);
+    if (st.available) cJSON_AddNumberToObject(v, "steps_today", st.today);
+    if (st.goal > 0) cJSON_AddNumberToObject(v, "step_goal", st.goal);
     if (s.gps_valid) {
         cJSON_AddNumberToObject(v, "latitude", s.lat);
         cJSON_AddNumberToObject(v, "longitude", s.lon);
@@ -383,6 +459,70 @@ static void add_reminder_values(cJSON *v, const vm_reminder_event_t *e)
     if (e->type != VM_REM_EVT_FIRED) cJSON_AddNumberToObject(v, "reminder_delay_s", e->delay_s);
 }
 
+static void add_fall_values(cJSON *v, const vm_fall_event_t *e)
+{
+    cJSON_AddStringToObject(v, "fall_event", fall_alert_event_name(e->type));
+    cJSON_AddNumberToObject(v, "fall_alert_id", e->alert_id);
+    cJSON_AddNumberToObject(v, "fall_impact_g", rnd(e->impact_g, 10));
+    cJSON_AddBoolToObject(v, "fall_free_fall", e->free_fall);
+    cJSON_AddNumberToObject(v, "fall_orientation_change_deg", rnd(e->orient_change_deg, 1));
+    if (e->type != VM_FALL_EVT_DETECTED) cJSON_AddNumberToObject(v, "fall_delay_s", e->delay_s);
+    if (e->type == VM_FALL_EVT_HELP) {
+        cJSON_AddStringToObject(v, "fall_help_reason", fall_alert_reason_name(e->reason));
+    }
+}
+
+// Fall events: sent as soon as possible, confirmed by PUBACK (see the handler).
+// Without wall-clock time they are still sent (one per message, no "ts":
+// ThingsBoard then uses the arrival time), because help must not wait for SNTP.
+static void send_fall_events(void)
+{
+    if (!s_mqtt || !(xEventGroupGetBits(g_events) & MQTT_CONNECTED_BIT)) return;
+    int64_t now_ms = esp_timer_get_time() / 1000;
+
+    portENTER_CRITICAL(&s_fall_lock);
+    bool in_flight = s_fall_msg_id >= 0 && now_ms - s_fall_sent_ms < FALL_RESEND_MS;
+    portEXIT_CRITICAL(&s_fall_lock);
+    if (in_flight) return;
+
+    size_t n = fall_alert_peek_events(s_fall_events, FALL_EVENTS_MAX);
+    if (n == 0) return;
+
+    int64_t epoch_now;
+    bool have_time = epoch_now_ms(&epoch_now);
+    char *json = NULL;
+    if (have_time) {
+        cJSON *arr = cJSON_CreateArray();
+        for (size_t i = 0; arr && i < n; i++) {
+            cJSON *vals = add_point(arr, epoch_now - (now_ms - s_fall_events[i].t_ms));
+            if (!vals) { cJSON_Delete(arr); arr = NULL; break; }
+            add_fall_values(vals, &s_fall_events[i]);
+        }
+        if (arr) { json = cJSON_PrintUnformatted(arr); cJSON_Delete(arr); }
+    } else {
+        n = 1;
+        cJSON *obj = cJSON_CreateObject();
+        if (obj) { add_fall_values(obj, &s_fall_events[0]); json = cJSON_PrintUnformatted(obj); cJSON_Delete(obj); }
+    }
+    if (!json) {
+        ESP_LOGE(TAG, "Sin memoria para los eventos de caída.");
+        return;
+    }
+
+    int id = esp_mqtt_client_publish(s_mqtt, TELEMETRY_TOPIC, json, 0, 1, 0);
+    free(json);
+    if (id < 0) {
+        ESP_LOGW(TAG, "No se pudo enviar el aviso de caída (%d); se reintenta.", id);
+        return;
+    }
+    portENTER_CRITICAL(&s_fall_lock);
+    s_fall_msg_id = id;
+    s_fall_last_seq = s_fall_events[n - 1].seq;
+    s_fall_sent_ms = now_ms;
+    portEXIT_CRITICAL(&s_fall_lock);
+    ESP_LOGW(TAG, "Eventos de caída enviados (%u), esperando confirmación.", (unsigned)n);
+}
+
 // Reminder events; they stay queued if publishing fails
 static void send_reminder_events(int64_t epoch_now)
 {
@@ -417,6 +557,32 @@ static void send_session_events(int64_t epoch_now)
     free(json);
 }
 
+// Finished days; they stay queued if publishing fails
+static void send_step_days(int64_t epoch_now)
+{
+    size_t n = steps_peek_days(s_step_days, STEP_DAYS_MAX);
+    if (n == 0) return;
+    int64_t uptime_now = esp_timer_get_time() / 1000;
+    cJSON *arr = cJSON_CreateArray();
+    if (!arr) return;
+    for (size_t i = 0; i < n; i++) {
+        const vm_steps_day_t *d = &s_step_days[i];
+        cJSON *vals = add_point(arr, epoch_now - (uptime_now - d->t_ms));
+        if (!vals) { cJSON_Delete(arr); return; }
+        char day[16];       // "YYYY-MM-DD" (room for any 32-bit value, as GCC checks)
+        snprintf(day, sizeof(day), "%04u-%02u-%02u", (unsigned)(d->day / 10000),
+                 (unsigned)(d->day / 100 % 100), (unsigned)(d->day % 100));
+        cJSON_AddStringToObject(vals, "steps_day", day);
+        cJSON_AddNumberToObject(vals, "steps_day_total", d->steps);
+        cJSON_AddNumberToObject(vals, "steps_day_goal", d->goal);
+    }
+    char *json = cJSON_PrintUnformatted(arr);
+    cJSON_Delete(arr);
+    if (!json) return;
+    if (publish_json(json)) steps_commit_days(s_step_days[n - 1].seq);
+    free(json);
+}
+
 // One cycle with connection: session events, status + pending windows.
 static void send_cycle(void)
 {
@@ -433,6 +599,7 @@ static void send_cycle(void)
 
     send_session_events(epoch_now);
     send_reminder_events(epoch_now);
+    send_step_days(epoch_now);
 
     for (int msg = 0; msg < TELEMETRY_MAX_MSGS_PER_CYCLE; msg++) {
         if (msg > 0) {
@@ -475,7 +642,7 @@ void task_telemetry(void *pvParameters)
     }
 
     bool was_online = true;
-    TickType_t last_wake = xTaskGetTickCount();
+    TickType_t next_cycle = xTaskGetTickCount();
     while (1) {
         bool online = (xEventGroupGetBits(g_events) & MQTT_CONNECTED_BIT) != 0;
 
@@ -494,6 +661,7 @@ void task_telemetry(void *pvParameters)
         }
 
         if (online) {
+            send_fall_events();
             send_cycle();
         } else if (was_online) {
             // Logged once per outage. Activity and session events are kept in
@@ -502,6 +670,20 @@ void task_telemetry(void *pvParameters)
         }
         was_online = online;
 
-        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(TELEMETRY_PERIOD_MS));
+        // Until the next cycle: wake at once for a help notice (TELEMETRY_URGENT_BIT)
+        // and check every URGENT_POLL_MS for fall events still unconfirmed.
+        next_cycle += pdMS_TO_TICKS(TELEMETRY_PERIOD_MS);
+        while (1) {
+            TickType_t now = xTaskGetTickCount();
+            int32_t left = (int32_t)(next_cycle - now);
+            if (left <= 0) {
+                if (-left > (int32_t)pdMS_TO_TICKS(TELEMETRY_PERIOD_MS)) next_cycle = now;   // fell behind
+                break;
+            }
+            TickType_t wait = (TickType_t)left;
+            if (wait > pdMS_TO_TICKS(URGENT_POLL_MS)) wait = pdMS_TO_TICKS(URGENT_POLL_MS);
+            xEventGroupWaitBits(g_events, TELEMETRY_URGENT_BIT, pdTRUE, pdFALSE, wait);
+            if (fall_alert_pending_events() > 0) send_fall_events();
+        }
     }
 }
