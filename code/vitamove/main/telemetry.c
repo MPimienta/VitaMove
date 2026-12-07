@@ -36,9 +36,17 @@ static const char *TAG = "VitaMove_Telemetry";
 // one point every ACTIVITY_WINDOW_MS even though data arrives every 30 s.
 // Without connection the windows stay in RAM (activity.c) and go out later,
 // with their original time, up to TELEMETRY_MAX_MSGS_PER_CYCLE per cycle.
+//
+// Voice commands do not wait for the cycle: voice_dispatch() sets
+// CMD_PENDING_BIT and this task sends them right away. Without connection
+// they are kept in RAM (s_cmds, HELP first) and sent, with the time they
+// were said, as soon as MQTT is back. They are lost on reboot.
 // ============================================================================
 static esp_mqtt_client_handle_t s_mqtt = NULL;
 static vm_activity_window_t s_batch[TELEMETRY_BATCH_MAX];
+
+static vm_command_t s_cmds[TELEMETRY_CMD_PENDING_MAX];   // urgent ones first
+static size_t s_cmd_count = 0;
 
 static void mqtt_event_handler(void *args, esp_event_base_t base, int32_t event_id, void *event_data)
 {
@@ -46,6 +54,8 @@ static void mqtt_event_handler(void *args, esp_event_base_t base, int32_t event_
     case MQTT_EVENT_CONNECTED:
         ESP_LOGI(TAG, "MQTT conectado a ThingsBoard.");
         xEventGroupSetBits(g_events, MQTT_CONNECTED_BIT);
+        // Wake the task so commands kept while offline go out now
+        xEventGroupSetBits(g_events, CMD_PENDING_BIT);
         break;
     case MQTT_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "MQTT desconectado.");
@@ -79,6 +89,11 @@ static esp_err_t mqtt_start(void)
     return err;
 }
 
+static bool mqtt_online(void)
+{
+    return s_mqtt != NULL && (xEventGroupGetBits(g_events) & MQTT_CONNECTED_BIT) != 0;
+}
+
 // Wall clock in ms, only if it has been set (SNTP or RTC)
 static bool epoch_now_ms(int64_t *out)
 {
@@ -95,6 +110,122 @@ static double rnd(double v, double scale)
 {
     return round(v * scale) / scale;
 }
+
+static bool publish_json(const char *json)
+{
+    int id = esp_mqtt_client_publish(s_mqtt, TELEMETRY_TOPIC, json, 0, 1, 0);
+    if (id < 0) {
+        ESP_LOGW(TAG, "MQTT: fallo al publicar (%d).", id);
+        return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// VOICE COMMANDS (store & forward)
+// ============================================================================
+
+static void cmd_remove(size_t i)
+{
+    memmove(&s_cmds[i], &s_cmds[i + 1], (s_cmd_count - i - 1) * sizeof(s_cmds[0]));
+    s_cmd_count--;
+}
+
+// Keeps a command until it is published. Urgent ones go after other urgent
+// ones but before normal ones. When full, a normal command is dropped first;
+// an SOS is only dropped to make room for a newer SOS.
+static void cmd_store(const vm_command_t *c)
+{
+    if (s_cmd_count == TELEMETRY_CMD_PENDING_MAX) {
+        size_t victim = s_cmd_count;
+        for (size_t i = 0; i < s_cmd_count; i++) {
+            if (!s_cmds[i].urgent) { victim = i; break; }
+        }
+        if (victim == s_cmd_count) {                 // all pending are urgent
+            if (!c->urgent) {
+                ESP_LOGW(TAG, "Comandos pendientes llenos de avisos SOS: se descarta '%s'.", c->cmd);
+                return;
+            }
+            victim = 0;                              // oldest SOS
+        }
+        ESP_LOGW(TAG, "Comandos pendientes llenos: se descarta '%s'.", s_cmds[victim].cmd);
+        cmd_remove(victim);
+    }
+
+    size_t pos = s_cmd_count;
+    if (c->urgent) {
+        pos = 0;
+        while (pos < s_cmd_count && s_cmds[pos].urgent) pos++;
+    }
+    memmove(&s_cmds[pos + 1], &s_cmds[pos], (s_cmd_count - pos) * sizeof(s_cmds[0]));
+    s_cmds[pos] = *c;
+    s_cmd_count++;
+}
+
+// Moves everything from the FreeRTOS queue (small, shared with the mic task)
+// to the local store, so the queue never fills while offline.
+static void cmd_drain_queue(void)
+{
+    vm_command_t c;
+    while (xQueueReceive(g_cmd_queue, &c, 0) == pdTRUE) {
+        cmd_store(&c);
+        if (!mqtt_online()) {
+            ESP_LOGW(TAG, "Sin conexión: comando '%s' guardado, se enviará al reconectar.", c.cmd);
+        }
+    }
+}
+
+// {"ts":<when it was said>, "values":{"command":"help"}}, or without "ts"
+// if the clock is not set (ThingsBoard then uses arrival time).
+static char *build_command_json(const vm_command_t *c)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return NULL;
+
+    int64_t epoch_now;
+    if (epoch_now_ms(&epoch_now)) {
+        int64_t ts = epoch_now - (esp_timer_get_time() / 1000 - c->uptime_ms);
+        cJSON *vals = cJSON_CreateObject();
+        if (!vals) { cJSON_Delete(root); return NULL; }
+        cJSON_AddNumberToObject(root, "ts", (double)ts);
+        cJSON_AddStringToObject(vals, "command", c->cmd);
+        cJSON_AddItemToObject(root, "values", vals);
+    } else {
+        cJSON_AddStringToObject(root, "command", c->cmd);
+    }
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return out;
+}
+
+// Publishes pending commands in order; stops at the first failure so nothing
+// is removed until it has been handed to MQTT.
+static void cmd_flush(void)
+{
+    while (s_cmd_count > 0 && mqtt_online()) {
+        char *json = build_command_json(&s_cmds[0]);
+        if (!json) {
+            ESP_LOGE(TAG, "Sin memoria para el JSON del comando.");
+            return;
+        }
+        bool ok = publish_json(json);
+        free(json);
+        if (!ok) return;                             // stays for the next try
+        ESP_LOGI(TAG, "Comando '%s' enviado.", s_cmds[0].cmd);
+        cmd_remove(0);
+    }
+}
+
+static void handle_commands(void)
+{
+    xEventGroupClearBits(g_events, CMD_PENDING_BIT);   // before draining: no lost wake-up
+    cmd_drain_queue();
+    cmd_flush();
+}
+
+// ============================================================================
+// PERIODIC TELEMETRY
+// ============================================================================
 
 // Latest status: battery, power, location...
 static void add_status_values(cJSON *v)
@@ -185,16 +316,6 @@ static char *build_status_json(void)
     return out;
 }
 
-static bool publish_json(const char *json)
-{
-    int id = esp_mqtt_client_publish(s_mqtt, TELEMETRY_TOPIC, json, 0, 1, 0);
-    if (id < 0) {
-        ESP_LOGW(TAG, "MQTT: fallo al publicar (%d).", id);
-        return false;
-    }
-    return true;
-}
-
 // One cycle with connection: status + pending windows.
 static void send_cycle(void)
 {
@@ -213,7 +334,9 @@ static void send_cycle(void)
         if (msg > 0) {
             if (activity_pending() == 0) break;
             vTaskDelay(pdMS_TO_TICKS(BACKLOG_MSG_GAP_MS));
-            if (!(xEventGroupGetBits(g_events) & MQTT_CONNECTED_BIT)) break;
+            // A backlog can take several seconds: don't make an SOS wait for it
+            handle_commands();
+            if (!mqtt_online()) break;
             epoch_now_ms(&epoch_now);
         }
         int64_t uptime_now = esp_timer_get_time() / 1000;
@@ -241,42 +364,45 @@ void task_telemetry(void *pvParameters)
 {
     // Wait for WiFi and start MQTT (once started, the client reconnects on its own).
     // A failed start is retried instead of ending the task for good.
+    // Commands said meanwhile are moved to the local store so the queue
+    // never fills up (voice_dispatch would otherwise reject an SOS).
     while (1) {
-        xEventGroupWaitBits(g_events, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
+        EventBits_t bits = xEventGroupWaitBits(g_events, WIFI_CONNECTED_BIT | CMD_PENDING_BIT,
+                                               pdFALSE, pdFALSE, portMAX_DELAY);
+        xEventGroupClearBits(g_events, CMD_PENDING_BIT);
+        cmd_drain_queue();
+        if (!(bits & WIFI_CONNECTED_BIT)) continue;
+
         if (mqtt_start() == ESP_OK) break;
         ESP_LOGE(TAG, "No se pudo arrancar el cliente MQTT; reintento en %d s.",
                  MQTT_START_RETRY_MS / 1000);
         vTaskDelay(pdMS_TO_TICKS(MQTT_START_RETRY_MS));
     }
 
+    const TickType_t period = pdMS_TO_TICKS(TELEMETRY_PERIOD_MS);
+    TickType_t next_cycle = xTaskGetTickCount();     // first cycle right away
     bool was_online = true;
-    TickType_t last_wake = xTaskGetTickCount();
+
     while (1) {
-        bool online = (xEventGroupGetBits(g_events) & MQTT_CONNECTED_BIT) != 0;
+        handle_commands();
 
-        // TODO: Comandos de voz pendientes
-        vm_command_t cmd;
-        while (xQueueReceive(g_cmd_queue, &cmd, 0) == pdTRUE) {
+        // Periodic part, when due (signed difference: safe across tick wrap)
+        if ((int32_t)(xTaskGetTickCount() - next_cycle) >= 0) {
+            bool online = mqtt_online();
             if (online) {
-                cJSON *c = cJSON_CreateObject();
-                cJSON_AddStringToObject(c, "command", cmd.cmd);
-                char *json = cJSON_PrintUnformatted(c);
-                cJSON_Delete(c);
-                if (json) { publish_json(json); free(json); }
-            } else {
-                ESP_LOGW(TAG, "Sin conexión: comando '%s' pendiente de guardar (TODO store&forward)", cmd.cmd);
+                send_cycle();
+            } else if (was_online) {
+                // Logged once per outage. Activity is kept in RAM (about 1 h);
+                // the status snapshot is not, the next one replaces it.
+                ESP_LOGW(TAG, "Sin conexión: la actividad se guarda en RAM hasta reconectar.");
             }
+            was_online = online;
+            next_cycle += period;
         }
 
-        if (online) {
-            send_cycle();
-        } else if (was_online) {
-            // Logged once per outage. Activity is kept in RAM (about 1 h);
-            // the status snapshot is not, the next one replaces it.
-            ESP_LOGW(TAG, "Sin conexión: la actividad se guarda en RAM hasta reconectar.");
-        }
-        was_online = online;
-
-        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(TELEMETRY_PERIOD_MS));
+        // Sleep until the next cycle or until a command arrives
+        TickType_t now = xTaskGetTickCount();
+        TickType_t wait = ((int32_t)(next_cycle - now) > 0) ? (TickType_t)(next_cycle - now) : 0;
+        xEventGroupWaitBits(g_events, CMD_PENDING_BIT, pdFALSE, pdFALSE, wait);
     }
 }

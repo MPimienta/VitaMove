@@ -2,10 +2,20 @@
 
 // ============================================================================
 // PROJECT CONFIG
-// No WiFi passwords here: networks are entered from the phone (WiFi setup
-// mode) and stored on the watch. For development, optional preset networks
-// go in secrets.h (git-ignored, see secrets.example.h).
+// No credentials here: this file is in a public repo.
+//  - WiFi networks are entered from the phone (WiFi setup mode) and stored on
+//    the watch. Optional preset networks for development go in secrets.h.
+//  - The ThingsBoard device token (ACCESS_TOKEN) goes in secrets.h.
+// secrets.h is git-ignored: copy secrets.example.h to secrets.h and fill it in.
 // ============================================================================
+
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+
+#ifndef ACCESS_TOKEN
+#error "Falta ACCESS_TOKEN: copia secrets.example.h a secrets.h y pon el token del dispositivo de ThingsBoard."
+#endif
 
 
 //TIME
@@ -17,12 +27,12 @@
 // ThingsBoard (MQTT)
 #define THINGSBOARD_URI         "mqtt://eu.thingsboard.cloud"
 #define THINGSBOARD_PORT        1883
-#define ACCESS_TOKEN            "rYqpdzYL5OiOXWl3NZoO"
 #define TELEMETRY_TOPIC         "v1/devices/me/telemetry"
 #define TELEMETRY_PERIOD_MS     30000   // one batch every 30 s
 #define TELEMETRY_BATCH_MAX     20      // activity windows per MQTT message
 #define TELEMETRY_MAX_MSGS_PER_CYCLE 6  // to empty a backlog after an outage
 #define MQTT_OUT_BUFFER_SIZE    4096    // a full batch is ~3 KB of JSON
+#define TELEMETRY_CMD_PENDING_MAX 16    // voice commands kept (RAM) while offline
 
 // WiFi
 #define WIFI_RETRIES_PER_NET    3
@@ -33,13 +43,23 @@
 #define FIRMWARE_URL            "https://raw.githubusercontent.com/MPimienta/VitaMove/master/firmware/firmware.bin"
 
 #define OTA_CHECK_PERIOD_MS     (6U * 60U * 60U * 1000U)   // every 6 horas
-                                                           
+
 // Microphone (Task 3)
 #define MIC_SAMPLE_RATE_HZ              16000
 #define MIC_MAX_RECORD_MS               3000    // max duration of a recording
+#define MIC_MIN_RECORD_MS               300     // shorter recordings are not recognised
 #define MIC_SETTLE_MS                   50      // discarded audio of recording start
-#define MIC_DEBUG_AUTORECORD_PERIOD_MS  0       // >0: records only every N ms (to test without display)
-                                                
+#define MIC_TAP_DEBOUNCE_MS             300     // taps closer than this are one tap
+#define MIC_DMA_DESC_NUM                8       // 8 x 480 frames = 240 ms of audio
+#define MIC_DMA_FRAME_NUM               480     //   buffered (default was ~90 ms)
+#define MIC_TASK_STACK                  8192    // raise when the recogniser is added
+#define MIC_DEBUG_AUTORECORD_PERIOD_MS  5       // >0: records only every N ms (to test without display)
+
+// Voice command feedback (motor)
+#define VOICE_URGENT_QUEUE_WAIT_MS      200     // max wait for room in the queue (SOS only)
+#define VIBE_SHORT_MS                   80
+#define VIBE_LONG_MS                    400
+
 #define ACCEL_READ_PERIOD_MS        100     // BMA423 period
 #define ACCEL_LOG_EVERY_N_SAMPLES   10
 

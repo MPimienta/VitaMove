@@ -130,10 +130,15 @@ void app_main(void)
     }
 
     // --- Tasks ---
+    // Mic before the display, so the first tap already finds its task.
+    // Not critical: without it the watch works, but voice commands don't.
+    if (mic_start() != ESP_OK) {
+        ESP_LOGE(TAG, "Micrófono no disponible; comandos de voz desactivados.");
+    }
+
     xTaskCreate(task_power_management, "Power_Task", 4096, NULL, 6, NULL);
     xTaskCreate(task_display, "Display_Task", 4096, NULL, 5, NULL);
     xTaskCreate(task_accelerometer, "Accel_Task", 4096, NULL, 5, NULL);
-    xTaskCreate(task_microphone, "Mic_Task", 4096, NULL, 5, NULL);
     xTaskCreate(task_rtc, "RTC_Task", 4096, NULL, 5, NULL);
     xTaskCreate(task_telemetry, "Telemetry_Task", 8192, NULL, 4, NULL);
     xTaskCreate(task_ble, "BLE_Task", 4096, NULL, 4, NULL);

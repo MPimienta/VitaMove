@@ -18,6 +18,7 @@
 #define MQTT_CONNECTED_BIT  BIT1
 #define MIC_RECORDING_BIT   BIT2
 #define DISPLAY_WAKE_BIT    BIT3
+#define CMD_PENDING_BIT     BIT4    // voice command queued: wakes the telemetry task
 extern EventGroupHandle_t g_events;
 
 // Shared state among tasks (protected by mutex)
@@ -55,9 +56,11 @@ typedef struct {
 
 extern SemaphoreHandle_t g_state_mutex;
 
-// Voice command queue (Task 3 -> Task 4)
+// Voice command queue (mic task -> telemetry task)
 typedef struct {
-    char cmd[32];
+    char    cmd[32];
+    int64_t uptime_ms;      // esp_timer ms when it was said (timestamp if sent later)
+    bool    urgent;         // SOS: sent first, never dropped for a normal command
 } vm_command_t;
 extern QueueHandle_t g_cmd_queue;
 

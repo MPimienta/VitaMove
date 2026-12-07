@@ -16,7 +16,7 @@ static const char *TAG = "VitaMove_HW";
 // ============================================================================
 i2c_master_bus_handle_t i2c_bus_0_handle;
 i2c_master_bus_handle_t i2c_touch_bus_handle;
-i2s_chan_handle_t rx_chan;                  // Handle del micrófono PDM
+i2s_chan_handle_t rx_chan;                  // PDM mic handle (NULL if init failed)
 
 // ============================================================================
 // HW INIT FUNCTIONS
@@ -57,10 +57,18 @@ esp_err_t init_spi_bus(void) {
     };
     return spi_bus_initialize(TFT_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO);
 }
+
 esp_err_t init_i2s_mic(void) {
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_MIC_PORT, I2S_ROLE_MASTER);
+    // Bigger DMA buffer than the default (~90 ms): the mic task shares the CPU
+    // with higher/equal priority tasks and must not drop audio if it is late.
+    chan_cfg.dma_desc_num  = MIC_DMA_DESC_NUM;
+    chan_cfg.dma_frame_num = MIC_DMA_FRAME_NUM;
     esp_err_t err = i2s_new_channel(&chan_cfg, NULL, &rx_chan);
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) {
+        rx_chan = NULL;
+        return err;
+    }
 
     i2s_pdm_rx_config_t pdm_rx_cfg = {
         .clk_cfg = I2S_PDM_RX_CLK_DEFAULT_CONFIG(MIC_SAMPLE_RATE_HZ),
@@ -73,10 +81,19 @@ esp_err_t init_i2s_mic(void) {
             },
         },
     };
+    // If recordings come out silent (RMS ~0), the mic may be on the other slot:
+    pdm_rx_cfg.slot_cfg.slot_mask = I2S_PDM_SLOT_RIGHT;
+
     // Channel remains initialized but DISABLED (push-to-talk, Task 3):
     // Mic task does i2s_channel_enable() when starting to record
     // and i2s_channel_disable when ending to save battery
-    return i2s_channel_init_pdm_rx_mode(rx_chan, &pdm_rx_cfg);
+    err = i2s_channel_init_pdm_rx_mode(rx_chan, &pdm_rx_cfg);
+    if (err != ESP_OK) {
+        // Leave rx_chan NULL so mic_start() knows the mic is unusable
+        i2s_del_channel(rx_chan);
+        rx_chan = NULL;
+    }
+    return err;
 }
 
 void init_gpios(void) {

@@ -21,6 +21,7 @@ const char *voice_command_name(voice_cmd_t cmd);
 // Returns VOICE_CMD_NONE if nothing recognized
 voice_cmd_t voice_recognize(const int16_t *pcm, size_t n_samples);
 
-// Associates the action to the recognized command (as of now, only enqueues is
-// for the telemetry task to send it)
+// Acts on the recognised command: queues it for the telemetry task (HELP
+// first), wakes that task, and vibrates so the user knows the result:
+// 1 short = sent, 2 short = SOS sent, 1 long = not understood, 3 short = error.
 void voice_dispatch(voice_cmd_t cmd);
