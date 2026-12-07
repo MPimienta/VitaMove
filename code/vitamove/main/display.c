@@ -112,6 +112,7 @@ static const char *TAG = "VitaMove_Display";
 static esp_lcd_panel_handle_t s_lcd_panel = NULL;
 static lv_indev_t *s_touch_indev = NULL;
 static volatile bool s_display_awake = false;   // also read by the touch ISR
+static bool s_lvgl_parked = false;              // extra LVGL lock held while dark
 static bool s_backlight_pwm = false;
 static int  s_backlight_pct = -1;
 
@@ -197,8 +198,11 @@ static void display_wake(lv_disp_t *disp)
         esp_lcd_panel_disp_on_off(s_lcd_panel, true);
     }
 #if VM_DISPLAY_PAUSE_LVGL
-    lv_timer_enable(true);
     lvgl_port_resume();
+    if (s_lvgl_parked) {                            // let the LVGL task run again
+        s_lvgl_parked = false;
+        lvgl_port_unlock();
+    }
     // The touch that woke the screen must not also press what is under it
     if (s_touch_indev) lv_indev_wait_release(s_touch_indev);
 #endif
@@ -222,13 +226,14 @@ static void display_sleep(lv_disp_t *disp)
         esp_lcd_panel_disp_sleep(s_lcd_panel, true);    // low-power mode, keeps its image
     }
 #if VM_DISPLAY_PAUSE_LVGL
-    // lvgl_port_stop() only stops LVGL's tick. With the tick frozen, LVGL can
-    // keep answering "next timer in a few ms"; the port task then calls
-    // vTaskDelay(0) in a loop and starves the idle task (task watchdog).
-    // Disabling the timers makes lv_timer_handler() return at once, so the
-    // port task sleeps its maximum time instead.
-    lv_timer_enable(false);
-    lvgl_port_stop();
+    lvgl_port_stop();                               // tick timer off, LVGL timers off
+    // Park the LVGL task: with its timers off, lv_timer_handler() returns 1,
+    // the port turns that into a 5 ms delay, and with FreeRTOS at 100 Hz that
+    // is vTaskDelay(0): the task never blocks and keeps a core at 100 %
+    // (task watchdog on IDLE0 when it runs on CPU 0). Holding one extra LVGL
+    // lock while dark makes it wait on the mutex instead (no CPU). Only this
+    // task uses the lock (recursive), and display_wake() releases it.
+    if (!s_lvgl_parked && lvgl_port_lock(0)) s_lvgl_parked = true;
 #endif
     ESP_LOGI(TAG, "Pantalla en suspensión (toque para despertar).");
 }

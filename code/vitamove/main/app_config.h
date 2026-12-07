@@ -25,7 +25,13 @@
 #define THINGSBOARD_PORT        1883
 #define ACCESS_TOKEN            "rYqpdzYL5OiOXWl3NZoO"
 #define TELEMETRY_TOPIC         "v1/devices/me/telemetry"
-#define TELEMETRY_PERIOD_MS     30000   // one batch every 30 s
+#define TELEMETRY_PERIOD_MS     300000  // status + activity every 5 min (on battery)
+#define TELEMETRY_PERIOD_USB_MS 30000   // every 30 s while on the charger (battery is not an issue)
+// Events (reminder answers, activity start/stop, finished days) are not kept
+// for the cycle: they go out within ~2 s (TELEMETRY_EVENT_POLL_MS). Falls are
+// sent at once, as before. Keep ThingsBoard's device inactivity timeout above
+// TELEMETRY_PERIOD_MS (its default, 10 min, is fine).
+#define TELEMETRY_EVENT_POLL_MS 2000
 #define TELEMETRY_BATCH_MAX     20      // activity windows per MQTT message
 #define TELEMETRY_MAX_MSGS_PER_CYCLE 6  // to empty a backlog after an outage
 #define MQTT_OUT_BUFFER_SIZE    4096    // a full batch is ~3 KB of JSON

@@ -35,7 +35,6 @@ static const char *TAG = "VitaMove_Telemetry";
 #define FALL_EVENTS_MAX         8            // per MQTT message
 #define STEP_DAYS_MAX           7            // per MQTT message
 #define FALL_RESEND_MS          10000        // no confirmation from ThingsBoard -> send again
-#define URGENT_POLL_MS          2000         // fall events are checked this often between cycles
 
 // ThingsBoard shared attributes: settings the caregiver edits on the device
 // (Device > Attributes > Shared attributes). The watch subscribes to changes
@@ -52,14 +51,19 @@ static const char *TAG = "VitaMove_Telemetry";
 // ============================================================================
 // TELEMETRY (Task 4): MQTT to ThingsBoard
 //
-// Every TELEMETRY_PERIOD_MS one message is sent with the format ThingsBoard
-// accepts for several points at once:
+// Every TELEMETRY_PERIOD_MS (5 min; 30 s on the charger) one message is sent
+// with the format ThingsBoard accepts for several points at once:
 //   [ {"ts":<ms>, "values":{activity window}}, ...,
 //     {"ts":<now>, "values":{battery, status...}} ]
 // Each activity window carries the time it was measured, so the charts show
-// one point every ACTIVITY_WINDOW_MS even though data arrives every 30 s.
+// one point every ACTIVITY_WINDOW_MS even though data arrives every 5 min.
 // Without connection the windows stay in RAM (activity.c) and go out later,
 // with their original time, up to TELEMETRY_MAX_MSGS_PER_CYCLE per cycle.
+//
+// Events do not wait for the cycle: activity start/stop, reminder events and
+// finished step days are sent within ~2 s (TELEMETRY_EVENT_POLL_MS), falls at
+// once. A full cycle is also sent at once when MQTT (re)connects and when the
+// charger is connected or removed.
 //
 // Activity sessions started on the watch (activity_session.c) are sent as
 // events with their own time, before the windows:
@@ -75,7 +79,7 @@ static const char *TAG = "VitaMove_Telemetry";
 //    "reminder_text", "reminder_time" ("HH:MM"), "reminder_dynamic",
 //    and for acknowledged/missed "reminder_delay_s"}
 //
-// Falls (fall_alert.c), sent AT ONCE (not on the 30 s cycle) and only
+// Falls (fall_alert.c), sent AT ONCE (not on the cycle) and only
 // considered delivered when ThingsBoard acknowledges them (MQTT QoS 1, PUBACK);
 // otherwise sent again every 10 s:
 //   {"fall_event":"detected"|"cancelled"|"help_requested", "fall_alert_id",
@@ -583,6 +587,27 @@ static void send_step_days(int64_t epoch_now)
     free(json);
 }
 
+// Events between cycles (they must not wait 5 min). Needs the wall clock for
+// their timestamps; without it they wait for the clock like the windows.
+static void send_events_now(void)
+{
+    int64_t epoch_now;
+    if (!epoch_now_ms(&epoch_now)) return;
+    send_session_events(epoch_now);
+    send_reminder_events(epoch_now);
+    send_step_days(epoch_now);
+}
+
+// Charger state; while the PMU reading is missing or stale ("unknown") the
+// last known value is kept, so a failed read is not taken as unplugging.
+static bool usb_connected_now(void)
+{
+    static bool last;
+    vm_state_t s = vm_state_get();
+    if (strcmp(s.battery_state, "unknown") != 0) last = s.usb_connected;
+    return last;
+}
+
 // One cycle with connection: session events, status + pending windows.
 static void send_cycle(void)
 {
@@ -670,9 +695,13 @@ void task_telemetry(void *pvParameters)
         }
         was_online = online;
 
-        // Until the next cycle: wake at once for a help notice (TELEMETRY_URGENT_BIT)
-        // and check every URGENT_POLL_MS for fall events still unconfirmed.
-        next_cycle += pdMS_TO_TICKS(TELEMETRY_PERIOD_MS);
+        // Until the next cycle. Every TELEMETRY_EVENT_POLL_MS (or at once for a
+        // help notice, TELEMETRY_URGENT_BIT): fall events, other events, and
+        // whether to send the whole cycle early (connection back, charger).
+        bool usb = usb_connected_now();
+        next_cycle += pdMS_TO_TICKS(usb ? TELEMETRY_PERIOD_USB_MS : TELEMETRY_PERIOD_MS);
+        const char *early = NULL;
+        bool was_on = online;
         while (1) {
             TickType_t now = xTaskGetTickCount();
             int32_t left = (int32_t)(next_cycle - now);
@@ -681,9 +710,20 @@ void task_telemetry(void *pvParameters)
                 break;
             }
             TickType_t wait = (TickType_t)left;
-            if (wait > pdMS_TO_TICKS(URGENT_POLL_MS)) wait = pdMS_TO_TICKS(URGENT_POLL_MS);
+            if (wait > pdMS_TO_TICKS(TELEMETRY_EVENT_POLL_MS)) wait = pdMS_TO_TICKS(TELEMETRY_EVENT_POLL_MS);
             xEventGroupWaitBits(g_events, TELEMETRY_URGENT_BIT, pdTRUE, pdFALSE, wait);
             if (fall_alert_pending_events() > 0) send_fall_events();
+
+            bool on = (xEventGroupGetBits(g_events) & MQTT_CONNECTED_BIT) != 0;
+            if (on && !was_on) { early = "conexión recuperada"; break; }
+            was_on = on;
+            bool usb_now = usb_connected_now();
+            if (usb_now != usb) { early = usb_now ? "cargador conectado" : "cargador retirado"; break; }
+            if (on) send_events_now();
+        }
+        if (early) {
+            ESP_LOGI(TAG, "Envío adelantado (%s).", early);
+            next_cycle = xTaskGetTickCount();
         }
     }
 }
