@@ -23,6 +23,17 @@ esp_err_t bma423_init(i2c_master_bus_handle_t bus);
 // Read raw acceleration from three axis (ACCEL_LSB_PER_G counts per g)
 esp_err_t bma423_read_accel(int16_t *x, int16_t *y, int16_t *z);
 
+// FIFO (ACCEL_USE_FIFO in app_config.h): the sensor keeps its own samples at
+// 50 Hz (100 Hz ODR, downsampled by 2 in the FIFO, filtered data), up to
+// BMA423_FIFO_MAX_FRAMES (~3.4 s), so the ESP32 can read them in one go about
+// once a second instead of waking every 20 ms.
+#define BMA423_FIFO_MAX_FRAMES      170     // 1024-byte FIFO / 6 bytes per frame
+bool bma423_fifo_enabled(void);
+// Reads every complete frame waiting, oldest first, up to max (each xyz[i]
+// in ACCEL_LSB_PER_G counts). *overflow = the FIFO was full: older samples
+// were lost (stream mode keeps the newest).
+esp_err_t bma423_fifo_read(int16_t (*xyz)[3], size_t max, size_t *n, bool *overflow);
+
 // Built-in step counter
 bool bma423_steps_available(void);
 // Steps counted by the sensor since its counter last started (firmware load

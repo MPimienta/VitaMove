@@ -16,15 +16,21 @@ static const char *TAG = "VitaMove_Accel";
 #define BMA423_REG_CHIP_ID      0x00
 #define BMA423_REG_DATA_8       0x12    // ACC_X_LSB; 0x12..0x17 = X, Y, Z (LSB, MSB)
 #define BMA423_REG_STEP_CNT_0   0x1E    // 0x1E..0x21: step counter, little endian
+#define BMA423_REG_FIFO_LEN_0   0x24    // bytes in the FIFO: 0x24 = bits 7:0, 0x25 = bits 13:8
+#define BMA423_REG_FIFO_DATA    0x26    // burst reads return consecutive FIFO bytes
 #define BMA423_REG_INTERNAL_ST  0x2A    // bits 4:0 = 0x01 when the feature engine runs
 #define BMA423_REG_ACC_CONF     0x40
 #define BMA423_REG_ACC_RANGE    0x41
+#define BMA423_REG_FIFO_DOWNS   0x45    // bit 7 = filtered data, bits 6:4 = downsampling (ODR / 2^n)
+#define BMA423_REG_FIFO_CFG_0   0x48    // bit 0 = stop when full, bit 1 = sensortime frame
+#define BMA423_REG_FIFO_CFG_1   0x49    // bit 6 = accelerometer data, bit 4 = headers
 #define BMA423_REG_INIT_CTRL    0x59
 #define BMA423_REG_FEAT_ADDR_L  0x5B    // feature memory address, in 16-bit words: bits 3:0
 #define BMA423_REG_FEAT_ADDR_H  0x5C    // ... bits 11:4
 #define BMA423_REG_FEATURES_IN  0x5E    // data port for the feature memory
 #define BMA423_REG_PWR_CONF     0x7C
 #define BMA423_REG_PWR_CTRL     0x7D
+#define BMA423_REG_CMD          0x7E
 
 #define BMA423_CHIP_ID          0x13
 #define BMA423_PWR_CTRL_ACC_EN  (1 << 2)
@@ -61,8 +67,25 @@ static const char *TAG = "VitaMove_Accel";
 
 #define BMA423_I2C_TIMEOUT_MS   100
 
+// FIFO: 100 Hz / 2 = 50 Hz, the rate the fall detection was tuned for (the
+// ODR stays at 100 Hz, as the step counter was tested with). Headerless
+// frames of 6 bytes (X, Y, Z like the data registers), stream mode (when full
+// the oldest are dropped), no sensortime frame.
+#define BMA423_FIFO_DOWNS_VALUE ((1 << 7) | (1 << 4))
+#define BMA423_FIFO_CFG_0_VALUE 0x00
+#define BMA423_FIFO_CFG_1_VALUE (1 << 6)
+#define BMA423_CMD_FIFO_FLUSH   0xB0
+#define BMA423_FIFO_SIZE        1024
+#define BMA423_FIFO_FRAME       6
+#define BMA423_FIFO_READ_CHUNK  (42 * BMA423_FIFO_FRAME)   // bytes per I2C read
+#define BMA423_FIFO_EMPTY_RAW   0x8000  // value of an over-read / invalid frame
+#if ACCEL_USE_FIFO && ACCEL_READ_PERIOD_MS != 20
+#error "ACCEL_USE_FIFO delivers 50 Hz (100 Hz / 2): ACCEL_READ_PERIOD_MS must be 20"
+#endif
+
 static i2c_master_dev_handle_t s_dev = NULL;
 static bool    s_steps_ok;
+static bool    s_fifo_ok;
 static uint8_t s_feat_lsb, s_feat_msb;      // start of the feature area
 
 // ============================================================================
@@ -209,10 +232,33 @@ static esp_err_t enable_step_counter(void)
 // ============================================================================
 // PUBLIC API
 // ============================================================================
+#if ACCEL_USE_FIFO
+// FIFO set-up, read back and emptied. Not fatal: without it the task reads
+// one sample every ACCEL_READ_PERIOD_MS as before.
+static esp_err_t setup_fifo(void)
+{
+    esp_err_t err = bma423_write_reg(BMA423_REG_FIFO_DOWNS, BMA423_FIFO_DOWNS_VALUE);
+    if (err == ESP_OK) err = bma423_write_reg(BMA423_REG_FIFO_CFG_0, BMA423_FIFO_CFG_0_VALUE);
+    if (err == ESP_OK) err = bma423_write_reg(BMA423_REG_FIFO_CFG_1, BMA423_FIFO_CFG_1_VALUE);
+    if (err != ESP_OK) return err;
+
+    uint8_t downs = 0, cfg1 = 0;
+    err = bma423_read_regs(BMA423_REG_FIFO_DOWNS, &downs, 1);
+    if (err == ESP_OK) err = bma423_read_regs(BMA423_REG_FIFO_CFG_1, &cfg1, 1);
+    if (err != ESP_OK) return err;
+    if ((downs & 0xF0) != BMA423_FIFO_DOWNS_VALUE || (cfg1 & 0x50) != BMA423_FIFO_CFG_1_VALUE) {
+        ESP_LOGE(TAG, "FIFO no configurada (0x45=0x%02X, 0x49=0x%02X).", downs, cfg1);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    return bma423_write_reg(BMA423_REG_CMD, BMA423_CMD_FIFO_FLUSH);
+}
+#endif
+
 esp_err_t bma423_init(i2c_master_bus_handle_t bus)
 {
     if (bus == NULL) return ESP_ERR_INVALID_STATE;
     s_steps_ok = false;
+    s_fifo_ok = false;
 
     i2c_device_config_t dev_cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
@@ -269,6 +315,15 @@ esp_err_t bma423_init(i2c_master_bus_handle_t bus)
     // Margin for accelerometer start before first read
     vTaskDelay(pdMS_TO_TICKS(50));
 
+#if ACCEL_USE_FIFO
+    esp_err_t fe = setup_fifo();
+    s_fifo_ok = (fe == ESP_OK);
+    if (!s_fifo_ok) {
+        ESP_LOGE(TAG, "FIFO del BMA423 no disponible (%s): lectura muestra a muestra.",
+                 esp_err_to_name(fe));
+    }
+#endif
+
     if (feat_running) {
         esp_err_t se = enable_step_counter();
         s_steps_ok = (se == ESP_OK);
@@ -298,6 +353,51 @@ esp_err_t bma423_read_accel(int16_t *x, int16_t *y, int16_t *z)
     *x = bma423_raw_to_counts(raw[0], raw[1]);
     *y = bma423_raw_to_counts(raw[2], raw[3]);
     *z = bma423_raw_to_counts(raw[4], raw[5]);
+    return ESP_OK;
+}
+
+bool bma423_fifo_enabled(void)
+{
+    return s_dev != NULL && s_fifo_ok;
+}
+
+esp_err_t bma423_fifo_read(int16_t (*xyz)[3], size_t max, size_t *n, bool *overflow)
+{
+    *n = 0;
+    *overflow = false;
+    if (!bma423_fifo_enabled()) return ESP_ERR_INVALID_STATE;
+
+    uint8_t len_raw[2];
+    esp_err_t err = bma423_read_regs(BMA423_REG_FIFO_LEN_0, len_raw, sizeof(len_raw));
+    if (err != ESP_OK) return err;
+    size_t len = (size_t)len_raw[0] | ((size_t)(len_raw[1] & 0x3F) << 8);
+    *overflow = len > BMA423_FIFO_SIZE - BMA423_FIFO_FRAME;
+
+    size_t frames = len / BMA423_FIFO_FRAME;
+    if (frames > max) frames = max;
+
+    uint8_t buf[BMA423_FIFO_READ_CHUNK];
+    size_t done = 0;
+    while (done < frames) {
+        size_t chunk = frames - done;
+        if (chunk > BMA423_FIFO_READ_CHUNK / BMA423_FIFO_FRAME) chunk = BMA423_FIFO_READ_CHUNK / BMA423_FIFO_FRAME;
+        err = bma423_read_regs(BMA423_REG_FIFO_DATA, buf, chunk * BMA423_FIFO_FRAME);
+        if (err != ESP_OK) return err;          // what was parsed is returned in *n
+        for (size_t f = 0; f < chunk; f++) {
+            const uint8_t *p = buf + f * BMA423_FIFO_FRAME;
+            uint16_t rx = (uint16_t)(p[0] | (p[1] << 8));
+            uint16_t ry = (uint16_t)(p[2] | (p[3] << 8));
+            uint16_t rz = (uint16_t)(p[4] | (p[5] << 8));
+            if (rx == BMA423_FIFO_EMPTY_RAW && ry == BMA423_FIFO_EMPTY_RAW && rz == BMA423_FIFO_EMPTY_RAW) {
+                continue;                       // not a sample
+            }
+            xyz[*n][0] = bma423_raw_to_counts(p[0], p[1]);
+            xyz[*n][1] = bma423_raw_to_counts(p[2], p[3]);
+            xyz[*n][2] = bma423_raw_to_counts(p[4], p[5]);
+            (*n)++;
+        }
+        done += chunk;
+    }
     return ESP_OK;
 }
 

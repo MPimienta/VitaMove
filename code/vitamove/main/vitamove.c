@@ -31,6 +31,7 @@
 #include "steps.h"
 #include "rtc.h"
 #include "display.h"
+#include "vm_pm.h"
 
 static const char *TAG = "VitaMove_Main";
 
@@ -43,8 +44,10 @@ static void fall_urgent_notify(void)
 // ============================================================================
 // TODO: TAREAS PENDIENTES (esqueletos)
 // ============================================================================
-void task_microphone(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(100)); } }
-void task_ble(void *pvParameters) { while(1) { vTaskDelay(pdMS_TO_TICKS(1000)); } }
+// Placeholders: they wait forever (waking every 100 ms / 1 s did nothing and
+// would keep the processor from sleeping)
+void task_microphone(void *pvParameters) { while(1) { vTaskDelay(portMAX_DELAY); } }
+void task_ble(void *pvParameters) { while(1) { vTaskDelay(portMAX_DELAY); } }
 
 
 void app_main(void)
@@ -92,6 +95,10 @@ void app_main(void)
 
     // --- Daily steps (saved total and goal; the sensor counts by itself) ---
     steps_init();
+
+    // --- Processor power management (frequency scaling + light sleep) ---
+    // Before WiFi starts. Does nothing unless enabled in menuconfig (vm_pm.h).
+    vm_pm_init();
 
     // --- Pila de red ---
     ESP_ERROR_CHECK(esp_netif_init());

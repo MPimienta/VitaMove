@@ -36,8 +36,23 @@
 #define TELEMETRY_MAX_MSGS_PER_CYCLE 6  // to empty a backlog after an outage
 #define MQTT_OUT_BUFFER_SIZE    4096    // a full batch is ~3 KB of JSON
 
+// Processor power management (vm_pm.c). Needs CONFIG_PM_ENABLE and
+// CONFIG_FREERTOS_USE_TICKLESS_IDLE in menuconfig; without them the watch
+// runs as before (always awake at full speed).
+#define VM_PM_MAX_MHZ               160     // = CPU frequency in menuconfig
+#define VM_PM_MIN_MHZ               40      // crystal frequency (lowest allowed)
+#define VM_PM_LIGHT_SLEEP           1       // 0 = only frequency scaling, never sleep
+#define VM_PM_PROFILE_LOG_MS        0       // >0: print PM locks/sleep time this often
+                                            // (time figures need CONFIG_PM_PROFILING)
+
 // WiFi
 #define WIFI_RETRIES_PER_NET    3
+// WiFi power save (wifi_manager.c): 1 = maximum (the radio wakes every
+// WIFI_LISTEN_INTERVAL beacons, ~0.3 s; data from ThingsBoard may arrive that
+// much later, what the watch sends is not delayed); 0 = minimum (every DTIM
+// beacon, as before). Off in setup mode (the phone needs the access point awake).
+#define WIFI_POWER_SAVE_MAX     1
+#define WIFI_LISTEN_INTERVAL    3
 
 // OTA
 #define CURRENT_FW_VERSION      "1.0.0"
@@ -52,6 +67,16 @@
 #define ACCEL_RANGE_G               8       // 2, 4, 8 or 16
 #define ACCEL_LSB_PER_G             (2048.0f / ACCEL_RANGE_G)   // 12-bit data
 #define ACCEL_LOG_EVERY_N_SAMPLES   50      // debug log once per second
+// FIFO batching: the BMA423 keeps the 50 Hz samples (up to ~3.4 s) and the
+// task reads them all every ACCEL_FIFO_READ_MS, so the ESP32 wakes once a
+// second instead of 50 times (needed for light sleep later). Fall detection
+// sees the same samples, up to ACCEL_FIFO_READ_MS later. 0 = old behaviour
+// (one read every ACCEL_READ_PERIOD_MS); it is also used automatically if the
+// FIFO can't be set up.
+#ifndef ACCEL_USE_FIFO
+#define ACCEL_USE_FIFO              1
+#endif
+#define ACCEL_FIFO_READ_MS          1000
 
 // Fall detection (fall_detect.c). The thresholds are grouped in three presets
 // (table at the top of fall_detect.c):

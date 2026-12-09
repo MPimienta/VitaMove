@@ -60,6 +60,23 @@ static const char *TAG = "VitaMove_WiFi";
   #define WIFI_PORTAL_IDLE_TIMEOUT_MS   (10 * 60 * 1000)
 #endif
 
+// WiFi power save (app_config.h). Connected to a router, the radio sleeps
+// between beacons:
+//  - WIFI_POWER_SAVE_MAX 1: WIFI_PS_MAX_MODEM, wakes every WIFI_LISTEN_INTERVAL
+//    beacons (3 x 102.4 ms ≈ 0.3 s with a usual router). Least power; data
+//    from ThingsBoard can arrive up to that much later. What the watch sends
+//    (falls, events) goes out at once either way.
+//  - 0: WIFI_PS_MIN_MODEM, wakes at every DTIM beacon (the router decides).
+// In setup mode (own network for the phone) power save is off: the access
+// point must stay awake for the phone.
+#ifndef WIFI_POWER_SAVE_MAX
+  #define WIFI_POWER_SAVE_MAX   1
+#endif
+#ifndef WIFI_LISTEN_INTERVAL
+  #define WIFI_LISTEN_INTERVAL  3
+#endif
+#define WIFI_PS_CONNECTED       (WIFI_POWER_SAVE_MAX ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM)
+
 #define RECONNECT_DELAY_US      (3000ULL * 1000ULL)     // 3 s between attempts
 #define PORTAL_CHECK_PERIOD_US  (30ULL * 1000ULL * 1000ULL)
 #define APPLY_DELAY_MS          1500                    // let the "saved" page reach the phone
@@ -209,6 +226,9 @@ static void connect_current(void)
     cfg.sta.threshold.authmode = n->pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     cfg.sta.pmf_cfg.capable  = true;
     cfg.sta.pmf_cfg.required = false;
+    // Told to the router when joining: how many beacons the watch may sleep
+    // through (it keeps our data for that long). Used by WIFI_PS_MAX_MODEM.
+    cfg.sta.listen_interval = WIFI_LISTEN_INTERVAL;
 
     ESP_LOGI(TAG, "Intentando conectar a red [%u]: '%s' (intento %d/%d)...",
              (unsigned)idx, n->ssid, attempt + 1, WIFI_RETRIES_PER_NET);
@@ -259,6 +279,7 @@ static void start_portal(const char *notice)
     ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
     ap.ap.max_connection = AP_MAX_CLIENTS;
 
+    esp_wifi_set_ps(WIFI_PS_NONE);      // the access point must stay awake for the phone
     esp_err_t err = esp_wifi_set_mode(WIFI_MODE_APSTA);
     if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_AP, &ap);
     if (err == ESP_OK) err = wifi_portal_start(on_portal_submit, notice);
@@ -267,6 +288,7 @@ static void start_portal(const char *notice)
                  esp_err_to_name(err));
         wifi_portal_stop();
         esp_wifi_set_mode(WIFI_MODE_STA);
+        esp_wifi_set_ps(WIFI_PS_CONNECTED);
         s_portal_active = false;
         esp_timer_start_once(s_reconnect_timer, RECONNECT_DELAY_US);
         return;
@@ -285,6 +307,7 @@ static void stop_portal(void)
     if (!s_portal_active) return;
     wifi_portal_stop();
     esp_wifi_set_mode(WIFI_MODE_STA);
+    esp_wifi_set_ps(WIFI_PS_CONNECTED); // back to power save for the router connection
     s_portal_active = false;
     s_portal_clients = 0;
     vm_state_set_wifi_setup(false, NULL, NULL);
@@ -505,6 +528,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         } else if (idx < s_num_networks) {
             vm_state_set_wifi(true, s_networks[idx].ssid, 0);
         }
+        wifi_ps_type_t ps = WIFI_PS_NONE;
+        esp_wifi_get_ps(&ps);
+        if (ps == WIFI_PS_MAX_MODEM) {
+            ESP_LOGI(TAG, "Ahorro WiFi máximo: escucha cada %d balizas.", WIFI_LISTEN_INTERVAL);
+        } else {
+            ESP_LOGI(TAG, "Ahorro WiFi %s.", ps == WIFI_PS_MIN_MODEM ? "mínimo (cada DTIM)" : "desactivado");
+        }
 
         if (g_events) {
             xEventGroupSetBits(g_events, WIFI_CONNECTED_BIT);
@@ -561,7 +591,7 @@ esp_err_t wifi_init(void)
         IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MIN_MODEM)); // Ahorro energético en reloj
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_CONNECTED));    // see WIFI_POWER_SAVE_MAX
     return esp_wifi_start();
 }
 

@@ -10,6 +10,7 @@
 #include "fall_alert.h"
 #include "steps.h"
 #include "vibration.h"
+#include "vm_pm.h"
 
 #include <stdio.h>
 #include <stdbool.h>
@@ -23,6 +24,7 @@
 #include "driver/ledc.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_sleep.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_vendor.h"
 #include "esp_lcd_panel_ops.h"
@@ -111,7 +113,7 @@ static const char *TAG = "VitaMove_Display";
 
 static esp_lcd_panel_handle_t s_lcd_panel = NULL;
 static lv_indev_t *s_touch_indev = NULL;
-static volatile bool s_display_awake = false;   // also read by the touch ISR
+static volatile bool s_display_awake = false;
 static bool s_lvgl_parked = false;              // extra LVGL lock held while dark
 static bool s_backlight_pwm = false;
 static int  s_backlight_pct = -1;
@@ -167,17 +169,77 @@ static int backlight_target(uint32_t inactive_ms)
 }
 
 // ----------------------------------------------------------------------------
-// Touch interrupt (ISR): wakes this task; the screen turns on if it was dark
+// Touch wake (screen dark). The touch chip's INT pin (TOUCH_IRQ_PIN) is set up
+// here, not by the touch driver, because it must also wake the processor from
+// light sleep, and in light sleep only a LEVEL can do that (not an edge):
+//  - the touch chip is put in "polling" mode: INT stays low while touched
+//  - the pin has a low-level interrupt that is armed only while the screen is
+//    dark and disarms itself when it fires (a level interrupt left on would
+//    fire again and again while the finger is down)
+//  - the same level is the light-sleep wake source (gpio_wakeup_enable)
+// Armed only when the pin is high, so a finger or a sleeve resting on the
+// screen can't keep the processor awake; the dark loop retries every 500 ms.
 // ----------------------------------------------------------------------------
-static void touch_isr(esp_lcd_touch_handle_t tp)
+#define FT6336_REG_G_MODE       0xA4    // 0 = polling (INT low while touched), 1 = trigger (pulses)
+
+static bool s_touch_wake_ok = false;
+static volatile bool s_touch_armed = false;
+
+static void touch_isr(void *arg)
 {
-    (void)tp;
-    // Only while dark: with the screen on, LVGL handles touches, and the chip
-    // pulses this pin many times per second during a swipe
-    if (s_display_awake) return;
+    (void)arg;
+    gpio_intr_disable(TOUCH_IRQ_PIN);       // one-shot: armed again when the screen goes dark
+    s_touch_armed = false;
     BaseType_t woken = pdFALSE;
     if (g_events) xEventGroupSetBitsFromISR(g_events, DISPLAY_WAKE_BIT, &woken);
     if (woken) portYIELD_FROM_ISR();
+}
+
+static void touch_wake_init(esp_lcd_panel_io_handle_t tp_io)
+{
+    uint8_t mode = 0x00;                    // polling: INT low for the whole touch
+    if (esp_lcd_panel_io_tx_param(tp_io, FT6336_REG_G_MODE, &mode, 1) != ESP_OK) {
+        ESP_LOGW(TAG, "No se pudo poner el táctil en modo 'polling'; despertar por toque puede fallar.");
+    }
+
+    const gpio_config_t io = {
+        .pin_bit_mask = 1ULL << TOUCH_IRQ_PIN,
+        .mode = GPIO_MODE_INPUT,
+        .intr_type = GPIO_INTR_DISABLE,     // armed later (screen dark)
+    };
+    esp_err_t err = gpio_config(&io);
+    if (err == ESP_OK) {
+        err = gpio_install_isr_service(0);
+        if (err == ESP_ERR_INVALID_STATE) err = ESP_OK;     // already installed
+    }
+    if (err == ESP_OK) err = gpio_isr_handler_add(TOUCH_IRQ_PIN, touch_isr, NULL);
+    if (err == ESP_OK) err = gpio_set_intr_type(TOUCH_IRQ_PIN, GPIO_INTR_LOW_LEVEL);
+    if (err == ESP_OK) err = gpio_intr_disable(TOUCH_IRQ_PIN);
+    if (err == ESP_OK) err = esp_sleep_enable_gpio_wakeup();
+    s_touch_wake_ok = (err == ESP_OK);
+    if (!s_touch_wake_ok) {
+        ESP_LOGE(TAG, "Interrupción del táctil no disponible (%s): tocar no encenderá la pantalla.",
+                 esp_err_to_name(err));
+    }
+}
+
+// Screen dark: arm the interrupt and the light-sleep wake (if the pin is free)
+static void touch_wake_arm(void)
+{
+    if (!s_touch_wake_ok || s_touch_armed) return;
+    if (gpio_get_level(TOUCH_IRQ_PIN) == 0) return;         // still touched: next loop
+    gpio_wakeup_enable(TOUCH_IRQ_PIN, GPIO_INTR_LOW_LEVEL);
+    s_touch_armed = true;
+    gpio_intr_enable(TOUCH_IRQ_PIN);
+}
+
+// Screen on: LVGL reads the touches; the pin must not wake or interrupt
+static void touch_wake_disarm(void)
+{
+    if (!s_touch_wake_ok) return;
+    gpio_intr_disable(TOUCH_IRQ_PIN);
+    gpio_wakeup_disable(TOUCH_IRQ_PIN);
+    s_touch_armed = false;
 }
 
 // ----------------------------------------------------------------------------
@@ -191,6 +253,8 @@ static void display_wake(lv_disp_t *disp)
 {
     if (s_display_awake) return;
     s_display_awake = true;
+    vm_pm_screen_on(true);                          // no light sleep, full clock while lit
+    touch_wake_disarm();
 
     if (s_lcd_panel) {
         esp_lcd_panel_disp_sleep(s_lcd_panel, false);
@@ -235,6 +299,8 @@ static void display_sleep(lv_disp_t *disp)
     // task uses the lock (recursive), and display_wake() releases it.
     if (!s_lvgl_parked && lvgl_port_lock(0)) s_lvgl_parked = true;
 #endif
+    touch_wake_arm();
+    vm_pm_screen_on(false);                         // the processor may sleep now
     ESP_LOGI(TAG, "Pantalla en suspensión (toque para despertar).");
 }
 
@@ -395,9 +461,7 @@ void task_display(void *pvParameters)
             .x_max = LCD_H_RES,
             .y_max = LCD_V_RES,
             .rst_gpio_num = -1,
-            .int_gpio_num = TOUCH_IRQ_PIN,
-            .levels = { .interrupt = 0 },           // INT goes low on touch
-            .interrupt_callback = touch_isr,        // wakes the screen
+            .int_gpio_num = GPIO_NUM_NC,            // INT pin handled by touch_wake_init()
             .flags = {
                 .swap_xy  = VM_TOUCH_SWAP_XY,
                 // Rotating the image 180° flips the touch mapping once more
@@ -408,6 +472,8 @@ void task_display(void *pvParameters)
         if (esp_lcd_touch_new_i2c_ft5x06(tp_io, &tp_cfg, &tp_handle) != ESP_OK) {
             ESP_LOGW(TAG, "FT6336U no respondió, continuando sin táctil.");
             tp_handle = NULL;
+        } else {
+            touch_wake_init(tp_io);
         }
     }
 
@@ -475,6 +541,7 @@ void task_display(void *pvParameters)
             if (!s_display_awake) {
 #if VM_DISPLAY_PAUSE_LVGL
                 bool wake = external_wake;
+                if (!wake) touch_wake_arm();        // in case the pin was still low before
 #else
                 bool wake = external_wake || inactive_ms < LOOP_DARK_MS;   // LVGL saw a touch
 #endif
