@@ -9,6 +9,7 @@
 
 #include "esp_log.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "nvs_flash.h"
@@ -32,6 +33,7 @@
 #include "rtc.h"
 #include "display.h"
 #include "vm_pm.h"
+#include "ble_beacon.h"
 
 static const char *TAG = "VitaMove_Main";
 
@@ -44,10 +46,8 @@ static void fall_urgent_notify(void)
 // ============================================================================
 // TODO: TAREAS PENDIENTES (esqueletos)
 // ============================================================================
-// Placeholders: they wait forever (waking every 100 ms / 1 s did nothing and
-// would keep the processor from sleeping)
+// Placeholder, not started (see the task list): the microphone doesn't work
 void task_microphone(void *pvParameters) { while(1) { vTaskDelay(portMAX_DELAY); } }
-void task_ble(void *pvParameters) { while(1) { vTaskDelay(portMAX_DELAY); } }
 
 
 void app_main(void)
@@ -165,9 +165,14 @@ void app_main(void)
     xTaskCreate(task_power_management, "Power_Task", 4096, NULL, 6, NULL);
     xTaskCreate(task_display, "Display_Task", 6144, NULL, 5, NULL);   // more UI than before
     xTaskCreate(task_accelerometer, "Accel_Task", 6144, NULL, 5, NULL);   // + steps (NVS, localtime)
-    xTaskCreate(task_microphone, "Mic_Task", 4096, NULL, 5, NULL);
+    // Mic_Task not started: placeholder (microphone broken), its 4 KB stack is
+    // internal RAM that MQTT needs with Bluetooth on
     xTaskCreate(task_rtc, "RTC_Task", 4096, NULL, 5, NULL);
     xTaskCreate(task_telemetry, "Telemetry_Task", 8192, NULL, 4, NULL);
-    xTaskCreate(task_ble, "BLE_Task", 4096, NULL, 4, NULL);
+    xTaskCreate(task_ble_beacon, "BLE_Task", 3072, NULL, 4, NULL);   // proximity beacon for the phone
     xTaskCreate(task_ota, "OTA_Task", 10240, NULL, 3, NULL);
+
+    ESP_LOGI(TAG, "RAM interna libre tras crear las tareas: %u bytes (bloque mayor %u).",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }

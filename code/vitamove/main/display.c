@@ -488,8 +488,8 @@ void task_display(void *pvParameters)
     const lvgl_port_display_cfg_t disp_cfg = {
         .io_handle = lcd_io,
         .panel_handle = s_lcd_panel,
-        .buffer_size = LCD_H_RES * 40,
-        .double_buffer = true,
+        .buffer_size = LCD_H_RES * DISPLAY_BUF_LINES,   // x2 buffers, internal DMA RAM
+        .double_buffer = DISPLAY_DOUBLE_BUFFER,
         .hres = LCD_H_RES,
         .vres = LCD_V_RES,
         .monochrome = false,

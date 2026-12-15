@@ -19,6 +19,12 @@
 #define DISPLAY_BRIGHTNESS_PCT      70      // normal
 #define DISPLAY_ALERT_BRIGHTNESS_PCT 100    // falls, reminders, "¿Sigues?"
 #define DISPLAY_DIM_BRIGHTNESS_PCT  20
+// LVGL draw buffers: (1 or 2) x 240 x lines x 2 bytes of internal DMA RAM.
+// One buffer of 20 lines (9.6 KB) instead of two of 40 (38 KB): internal RAM
+// is short with Bluetooth on. Drawing waits for each SPI transfer, which is
+// not noticeable on this screen.
+#define DISPLAY_BUF_LINES           20
+#define DISPLAY_DOUBLE_BUFFER       0
 
 // ThingsBoard (MQTT)
 #define THINGSBOARD_URI         "mqtt://eu.thingsboard.cloud"
@@ -44,6 +50,14 @@
 #define VM_PM_LIGHT_SLEEP           1       // 0 = only frequency scaling, never sleep
 #define VM_PM_PROFILE_LOG_MS        0       // >0: print PM locks/sleep time this often
                                             // (time figures need CONFIG_PM_PROFILING)
+
+// BLE proximity beacon (ble_beacon.c): short bursts so the phone app knows
+// the watch is near (its location is then the watch's). Needs Bluetooth on in
+// menuconfig, host "controller only", controller mode "BLE only".
+#define BLE_BEACON_ENABLED          1
+#define BLE_BEACON_PERIOD_MS        30000   // one burst every 30 s
+#define BLE_BEACON_BURST_MS         3000    // radio on for 3 s
+#define BLE_BEACON_ADV_INTERVAL_MS  100     // one advertisement every 100 ms during a burst
 
 // WiFi
 #define WIFI_RETRIES_PER_NET    3

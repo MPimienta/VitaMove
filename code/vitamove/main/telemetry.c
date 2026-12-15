@@ -13,6 +13,7 @@
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "mqtt_client.h"        // espressif/mqtt
 #include "cJSON.h"              // espressif/cjson
 
@@ -24,6 +25,7 @@
 #include "reminders.h"
 #include "fall_alert.h"
 #include "steps.h"
+#include "ble_beacon.h"
 
 static const char *TAG = "VitaMove_Telemetry";
 
@@ -239,6 +241,14 @@ static void mqtt_event_handler(void *args, esp_event_base_t base, int32_t event_
         esp_mqtt_client_subscribe(s_mqtt, ATTR_TOPIC, 1);
         esp_mqtt_client_subscribe(s_mqtt, ATTR_RESPONSE_TOPIC, 1);
         esp_mqtt_client_publish(s_mqtt, ATTR_REQUEST_TOPIC, ATTR_REQUEST_JSON, 0, 1, 0);
+        {
+            // Client attribute: the ID in this watch's BLE beacon, so the phone
+            // app knows which beacon to look for (ble_beacon.h)
+            char id[9], json[32];
+            ble_beacon_id_str(id);
+            snprintf(json, sizeof(json), "{\"ble_id\":\"%s\"}", id);
+            esp_mqtt_client_publish(s_mqtt, ATTR_TOPIC, json, 0, 1, 0);
+        }
         break;
     case MQTT_EVENT_DATA:
         on_mqtt_data((esp_mqtt_event_handle_t)event_data);
@@ -661,8 +671,12 @@ void task_telemetry(void *pvParameters)
     while (1) {
         xEventGroupWaitBits(g_events, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
         if (mqtt_start() == ESP_OK) break;
-        ESP_LOGE(TAG, "No se pudo arrancar el cliente MQTT; reintento en %d s.",
-                 MQTT_START_RETRY_MS / 1000);
+        // Usual cause: no internal RAM for the MQTT task's stack
+        ESP_LOGE(TAG, "No se pudo arrancar el cliente MQTT; reintento en %d s. "
+                 "RAM interna libre %u bytes, bloque mayor %u.",
+                 MQTT_START_RETRY_MS / 1000,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         vTaskDelay(pdMS_TO_TICKS(MQTT_START_RETRY_MS));
     }
 
