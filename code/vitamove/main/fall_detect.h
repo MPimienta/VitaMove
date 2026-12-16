@@ -15,17 +15,21 @@
 //     without knowing the wrist orientation: integral of (1 g - |a|) while the
 //     magnitude is below 1 g (a body falling feels "lighter"), with a leak.
 //     Required at LOW and MEDIUM. Deliberate arm movements (hand onto the
-//     table, patting the thigh) only reach a fraction of it.
+//     table, patting the thigh) only reach a fraction of it. At LOW/MEDIUM
+//     the "light" phase (under 0.6 g) must also last min_dip_ms: a forceful
+//     arm swing onto an armrest can build the same speed, but in ~0.2 s.
 //  2. IMPACT: magnitude >= impact_g and SHARP (it rose at least rise_g above
 //     the lowest reading of the 200 ms before).
 //  3. SETTLE: FALL_SETTLE_MS skipped (bounces).
-//  4. STILL: for still_ms the wrist barely moves and is at rest (~1 g).
-//  5. ARM NOT HANGING DOWN (LOW/MEDIUM): the forearm is not within
-//     FALL_ARM_DOWN_DEG of vertical (standing or sitting with the arm hanging).
+//  4. POST (post_ms, 2-3 s): the person may move (roll over, try to get up);
+//     only rejected if the movement looks like normal activity (std. dev. of
+//     the magnitude >= active_sd_g) or the average is far from 1 g.
+//  5. ARM NOT HANGING DOWN: at the end of POST the forearm is not within
+//     FALL_ARM_DOWN_DEG of vertical (standing or walking with the arm hanging).
 //  6. ENOUGH EVIDENCE (points >= min_points): very hard impact 3 (it is also
 //     strong), strong impact 1, wrist turned >= orient_deg 1, and at HIGH
 //     (where the descent is optional) a descent 2.
-// Movement during STILL cancels the candidate; a new impact restarts it.
+// Impacts during SETTLE/POST only raise the peak (movement on the floor).
 //
 // Presets: FALL_SENSITIVITY (app_config.h), table at the top of fall_detect.c.
 // Each finished candidate leaves a verdict (fall_detect_take_verdict).
@@ -52,7 +56,9 @@ typedef enum {
     VM_FALL_REJ_MOVED,          // movement after the impact
     VM_FALL_REJ_NOT_RESTING,    // still, but not at rest (average far from 1 g)
     VM_FALL_REJ_ARM_DOWN,       // arm hanging straight down afterwards
-    VM_FALL_REJ_EVIDENCE,       // still, but not enough points
+    VM_FALL_REJ_EVIDENCE,       // not enough points
+    VM_FALL_REJ_SHORT_DROP,     // the drop was too short: an arm swing, not a body falling
+    VM_FALL_REJ_SAME_POSTURE,   // the wrist ends where it was 1-5 s before: arm gesture
 } vm_fall_result_t;
 
 typedef struct {
@@ -60,10 +66,14 @@ typedef struct {
     float    peak_g;            // impact peak
     float    rise_g;            // how sharp: peak minus the minimum just before
     float    descent_mps;       // drop speed estimate before the impact (m/s)
+    float    dip_min_g;         // lowest magnitude in the second before (diagnostics)
+    int      dip_ms;            // time under 0.6 g in the second before (diagnostics)
+    float    back_deg;          // smallest angle between the final posture and the
+                                // postures 1-5 s before the impact (-1 = not measured)
     bool     free_fall;         // descent_mps above the preset threshold
-    float    orient_deg;        // only once the STILL phase ended, else -1
+    float    orient_deg;        // only once the POST window ended, else -1
     float    arm_deg;           // forearm angle from vertical at the end, else -1
-    float    still_sd_g;        // movement measured in the STILL phase
+    float    still_sd_g;        // movement measured in the POST window
     float    still_mean_g;
     int      points;
     int      min_points;
@@ -76,7 +86,7 @@ void fall_detect_set_sensitivity(vm_fall_sensitivity_t level);
 vm_fall_sensitivity_t fall_detect_get_sensitivity(void);
 
 // One reading in g and its time in ms. Returns true (and fills *info) when a
-// fall is confirmed, i.e. FALL_SETTLE_MS + still_ms after the impact.
+// fall is confirmed, i.e. FALL_SETTLE_MS + post_ms after the impact (3-4 s).
 bool fall_detect_add_sample(float ax, float ay, float az, int64_t now_ms, vm_fall_info_t *info);
 
 // Verdict of the last finished candidate (confirmed or rejected). Returns

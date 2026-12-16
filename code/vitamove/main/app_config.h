@@ -123,7 +123,7 @@
 // telemetry value of that axis (accel_x or accel_y) must be close to ±256.
 #define FALL_FOREARM_AXIS           1
 #define FALL_ARM_DOWN_DEG           25.0f   // forearm this close to vertical = hanging
-#define FALL_SETTLE_MS              1500    // ignored after the impact (bounces)
+#define FALL_SETTLE_MS              1000    // ignored after the impact (bounces)
 #define FALL_LOG_CANDIDATES         1       // log every candidate (for tuning)
 
 // Fall alert (fall_alert.c)

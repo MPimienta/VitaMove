@@ -80,15 +80,17 @@ static void log_fall_verdict(void)
     if (!fall_detect_take_verdict(&v)) return;
 #if FALL_LOG_CANDIDATES
     if (v.orient_deg < 0) {
-        ESP_LOGI(TAG, "Posible caída -> %s | bajada %.1f m/s, pico %.1f g, brusquedad %.1f g, "
-                 "movimiento %.2f g", fall_detect_result_str(v.result), v.descent_mps, v.peak_g,
-                 v.rise_g, v.still_sd_g);
+        ESP_LOGI(TAG, "Posible caída -> %s | bajada %.1f m/s (mín %.2f g, %d ms < 0.6 g), "
+                 "pico %.1f g, brusquedad %.1f g", fall_detect_result_str(v.result), v.descent_mps,
+                 v.dip_min_g, v.dip_ms, v.peak_g, v.rise_g);
     } else {
-        ESP_LOGI(TAG, "Posible caída -> %s | bajada %.1f m/s, pico %.1f g, brusquedad %.1f g, "
-                 "giro %.0f°, brazo %.0f° de la vertical, movimiento %.2f g (media %.2f g), "
-                 "puntos %d/%d", fall_detect_result_str(v.result), v.descent_mps, v.peak_g,
-                 v.rise_g, v.orient_deg, v.arm_deg, v.still_sd_g, v.still_mean_g,
-                 v.points, v.min_points);
+        ESP_LOGI(TAG, "Posible caída -> %s | bajada %.1f m/s (mín %.2f g, %d ms < 0.6 g), "
+                 "pico %.1f g, brusquedad %.1f g, giro %.0f°, postura nueva %.0f° (vs 1-5 s antes), "
+                 "brazo %.0f° de la vertical, "
+                 "movimiento %.2f g (media %.2f g), puntos %d/%d", fall_detect_result_str(v.result),
+                 v.descent_mps, v.dip_min_g, v.dip_ms, v.peak_g, v.rise_g, v.orient_deg, v.back_deg,
+                 v.arm_deg,
+                 v.still_sd_g, v.still_mean_g, v.points, v.min_points);
     }
 #endif
 }

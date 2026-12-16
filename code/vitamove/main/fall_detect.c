@@ -21,19 +21,38 @@ typedef struct {
     float   rise_g;         // sharpness: peak - minimum of the 200 ms before
     float   descent_mps;    // fast drop before the impact (m/s)
     bool    need_descent;   // descent required (else it is worth 2 points)
+    int     min_dip_ms;     // the drop lasted at least this long under DIP_G:
+                            // a body falls for ~0.3-0.5 s, a forceful arm swing
+                            // (arm dropped onto an armrest) for ~0.2 s
     float   orient_deg;     // wrist turned (1 point)
-    bool    arm_check;      // reject if the forearm ends hanging down
-    int     still_ms;       // how long it must stay still after FALL_SETTLE_MS
-    float   still_sd_g;     // "still": std. deviation of the magnitude below this
+    float   new_posture_deg;// the wrist must END in a posture it did not have in
+                            // the seconds before (0 = no check). A fall turns the
+                            // whole body ~90 deg; an arm gesture (arm raised and
+                            // dropped onto the armrest) brings it back to where it was
+    bool    arm_check;      // reject if the forearm ends hanging down (standing)
+    int     post_ms;        // posture window after FALL_SETTLE_MS
+    float   active_sd_g;    // movement in that window at or above this = normal
+                            // activity resumed (walking...), not a person on the floor
     int     min_points;
 } preset_t;
 
+// After the impact the person does NOT have to stay still: someone who has
+// fallen often moves (rolls over, tries to get up). The window after the
+// impact only checks where the wrist ends up (not hanging down = not standing)
+// and that the movement is not normal activity such as walking.
 static const preset_t PRESETS[] = {
-    //  impact strong hard  rise  descent need  orient arm  still_ms sd   points
-    [VM_FALL_SENS_LOW]    = { 3.5f, 4.0f, 5.5f, 2.2f, 1.3f, true,  50.0f, true,  15000, 0.08f, 2 },
-    [VM_FALL_SENS_MEDIUM] = { 3.0f, 3.5f, 5.0f, 1.8f, 1.0f, true,  45.0f, true,  10000, 0.10f, 2 },
-    [VM_FALL_SENS_HIGH]   = { 2.5f, 3.0f, 4.0f, 1.2f, 0.7f, false, 35.0f, false,  5000, 0.12f, 1 },
+    //  impact strong hard  rise  descent need  dip_ms orient new   arm   post_ms active points
+    [VM_FALL_SENS_LOW]    = { 3.5f, 4.0f, 5.5f, 2.2f, 1.3f, true,  200, 50.0f, 35.0f, true,  3000, 0.30f, 2 },
+    [VM_FALL_SENS_MEDIUM] = { 3.0f, 3.5f, 5.0f, 1.8f, 1.0f, true,  150, 45.0f, 30.0f, true,  2500, 0.40f, 2 },
+    [VM_FALL_SENS_HIGH]   = { 2.5f, 3.0f, 4.0f, 1.2f, 0.7f, false,   0, 35.0f,  0.0f, true,  2500, 0.50f, 1 },
 };
+
+// Posture at the end of the window (where the wrist ends up) is measured over
+// its last POST_END_MS. The wrist turn is the largest one seen in any
+// POST_BLOCK_MS block of the window (someone trying to get up may end the
+// window half up, after having been lying).
+#define POST_END_MS         1000
+#define POST_BLOCK_MS       500
 
 #ifndef FALL_SENSITIVITY
 #define FALL_SENSITIVITY VM_FALL_SENS_MEDIUM
@@ -45,9 +64,10 @@ static const preset_t PRESETS[] = {
 #define FALL_ARM_DOWN_DEG 25.0f     // SFU study: 0-25 deg = "arm hanging down"
 #endif
 
-// After the impact the wrist must be at rest: average magnitude ~1 g
-#define REST_MIN_G          0.80f
-#define REST_MAX_G          1.20f
+// After the impact the average magnitude must be close to 1 g (lying or
+// moving slowly on the floor; far from it = still in a big movement)
+#define REST_MIN_G          0.70f
+#define REST_MAX_G          1.30f
 
 // Low-pass filter of the acceleration vector = where "down" is for the wrist.
 // Time constant ~1 s: reflects the posture before the impact, not the impact.
@@ -58,9 +78,17 @@ static const preset_t PRESETS[] = {
 #define G_MPS2              9.81f
 
 #define PRE_N               10      // magnitudes kept for sharpness (200 ms)
+#define DIP_G               0.6f    // "light" reading (diagnostics: dip length)
 #define DESC_N              50      // descent values kept (1 s before the impact)
 
-typedef enum { ST_IDLE = 0, ST_SETTLE, ST_STILL } state_t;
+// Posture history: means of HIST_BLOCK_MS blocks while idle. At the impact the
+// blocks from HIST_N*HIST_BLOCK_MS to HIST_SKIP*HIST_BLOCK_MS before it are kept
+// (5 s .. 1 s before: the last second is the movement itself).
+#define HIST_BLOCK_MS       500
+#define HIST_N              10
+#define HIST_SKIP           2
+
+typedef enum { ST_IDLE = 0, ST_SETTLE, ST_POST } state_t;
 
 static vm_fall_sensitivity_t s_level = FALL_SENSITIVITY;
 
@@ -77,20 +105,35 @@ static struct {
     float    pre_mag[PRE_N];
     int      pre_n, pre_i;
     float    desc[DESC_N];
+    float    mag1s[DESC_N];         // magnitudes of the last second (diagnostics)
+    int      mag1s_i;
     int      desc_n, desc_i;
     float    v_drop;                // current descent estimate (m/s)
+    float    hist[HIST_N][3];       // posture blocks (ring)
+    int      hist_n, hist_i;
+    double   hacc[3];
+    int      hacc_n;
 
     // current candidate
     float    pre[3];                // posture before the impact
     float    pre_min;               // lowest magnitude just before the impact
     float    peak_g;
     float    descent;               // highest descent in the second before
+    float    dip_min_g;             // lowest magnitude in the second before
+    int      dip_ms;                // time under DIP_G in the second before
     int64_t  impact_ms;
+    float    before[HIST_N][3];     // postures 5..1 s before the impact
+    int      n_before;
 
-    // STILL phase statistics (Welford on the magnitude + mean vector)
+    // POST window statistics (Welford on the magnitude) and mean vector of
+    // its last POST_END_MS (final posture)
     uint32_t n;
     double   mean, m2;
     double   sum[3];
+    uint32_t n_end;
+    double   blk[3];                // current block sum
+    uint32_t n_blk;
+    float    max_orient;
 
     // last verdict
     vm_fall_verdict_t verdict;
@@ -121,10 +164,12 @@ const char *fall_detect_result_str(vm_fall_result_t r)
     case VM_FALL_OK:              return "CAÍDA";
     case VM_FALL_REJ_NO_DESCENT:  return "descartado: sin bajada rápida antes";
     case VM_FALL_REJ_SOFT:        return "descartado: impacto poco brusco";
-    case VM_FALL_REJ_MOVED:       return "descartado: movimiento después";
-    case VM_FALL_REJ_NOT_RESTING: return "descartado: no está en reposo";
-    case VM_FALL_REJ_ARM_DOWN:    return "descartado: brazo colgando";
+    case VM_FALL_REJ_MOVED:       return "descartado: sigue con actividad normal";
+    case VM_FALL_REJ_NOT_RESTING: return "descartado: no queda en el suelo";
+    case VM_FALL_REJ_ARM_DOWN:    return "descartado: brazo colgando (de pie)";
     case VM_FALL_REJ_EVIDENCE:    return "descartado: pocas pruebas";
+    case VM_FALL_REJ_SHORT_DROP:  return "descartado: bajada demasiado corta (gesto del brazo)";
+    case VM_FALL_REJ_SAME_POSTURE: return "descartado: el brazo vuelve a la postura de antes (gesto)";
     }
     return "?";
 }
@@ -163,13 +208,39 @@ static void start_candidate(float mag, int64_t now_ms)
     for (int i = 0; i < s.pre_n; i++) {
         if (s.pre_mag[i] < s.pre_min) s.pre_min = s.pre_mag[i];
     }
+    s.dip_min_g = mag;
+    s.dip_ms = 0;
+    for (int i = 0; i < s.desc_n; i++) {
+        if (s.mag1s[i] < s.dip_min_g) s.dip_min_g = s.mag1s[i];
+        if (s.mag1s[i] < DIP_G) s.dip_ms += ACCEL_READ_PERIOD_MS;
+    }
     s.descent = 0;
     for (int i = 0; i < s.desc_n; i++) {
         if (s.desc[i] > s.descent) s.descent = s.desc[i];
     }
     s.peak_g = mag;
     s.impact_ms = now_ms;
+    // postures of the seconds before, oldest first, without the newest HIST_SKIP
+    s.n_before = 0;
+    for (int k = 0; k < s.hist_n - HIST_SKIP; k++) {
+        int idx = (s.hist_i - s.hist_n + k + HIST_N) % HIST_N;
+        memcpy(s.before[s.n_before++], s.hist[idx], sizeof(s.before[0]));
+    }
 }
+
+// Smallest angle between the final posture and the postures of the seconds
+// before the impact (-1 = no history, e.g. just after boot)
+static float back_angle_deg(const float post[3])
+{
+    float best = -1.0f;
+    for (int k = 0; k < s.n_before; k++) {
+        float a = angle_deg(s.before[k], post);
+        if (best < 0 || a < best) best = a;
+    }
+    return best;
+}
+
+static float s_back_deg = -1.0f;
 
 static void finish(vm_fall_result_t r, float orient, float arm, double sd, double mean, int points)
 {
@@ -178,8 +249,11 @@ static void finish(vm_fall_result_t r, float orient, float arm, double sd, doubl
         .peak_g = s.peak_g,
         .rise_g = s.peak_g - s.pre_min,
         .descent_mps = s.descent,
+        .dip_min_g = s.dip_min_g,
+        .dip_ms = s.dip_ms,
         .free_fall = s.descent >= P()->descent_mps,
         .orient_deg = orient,
+        .back_deg = s_back_deg,
         .arm_deg = arm,
         .still_sd_g = (float)sd,
         .still_mean_g = (float)mean,
@@ -188,6 +262,7 @@ static void finish(vm_fall_result_t r, float orient, float arm, double sd, doubl
     };
     s.verdict_new = true;
     s.st = ST_IDLE;
+    s_back_deg = -1.0f;
 }
 
 bool fall_detect_take_verdict(vm_fall_verdict_t *out)
@@ -227,40 +302,56 @@ bool fall_detect_add_sample(float ax, float ay, float az, int64_t now_ms, vm_fal
                 finish(VM_FALL_REJ_NO_DESCENT, -1, -1, 0, 0, 0);
                 break;
             }
+            if (p->need_descent && s.dip_ms < p->min_dip_ms) {
+                finish(VM_FALL_REJ_SHORT_DROP, -1, -1, 0, 0, 0);
+                break;
+            }
             if (s.peak_g - s.pre_min < p->rise_g) {
                 finish(VM_FALL_REJ_SOFT, -1, -1, 0, 0, 0);
                 break;
             }
-            s.st = ST_STILL;
+            s.st = ST_POST;
             s.n = 0; s.mean = s.m2 = 0;
             s.sum[0] = s.sum[1] = s.sum[2] = 0;
+            s.n_end = 0;
+            s.blk[0] = s.blk[1] = s.blk[2] = 0;
+            s.n_blk = 0;
+            s.max_orient = 0;
         }
         break;
 
-    case ST_STILL: {
-        if (mag >= p->impact_g) {               // a new impact: start over from it
-            start_candidate(mag, now_ms);
-            break;
-        }
+    case ST_POST: {
+        // Peaks here are movement on the floor or getting up: they don't start
+        // a new candidate (that would need a new fast drop and lose this one)
+        if (mag > s.peak_g) s.peak_g = mag;
         s.n++;
         double d = mag - s.mean;
         s.mean += d / s.n;
         s.m2 += d * (mag - s.mean);
-        s.sum[0] += ax; s.sum[1] += ay; s.sum[2] += az;
-
-        // Early cancel: clear movement (checked once there are enough readings)
-        if (s.n >= 10) {
-            double sd = sqrt(s.m2 / (s.n - 1));
-            if (sd > 2.0 * p->still_sd_g) {
-                finish(VM_FALL_REJ_MOVED, -1, -1, sd, s.mean, 0);
-                break;
-            }
+        int64_t since = now_ms - s.impact_ms - FALL_SETTLE_MS;
+        s.blk[0] += ax; s.blk[1] += ay; s.blk[2] += az;
+        s.n_blk++;
+        if ((int64_t)s.n_blk * ACCEL_READ_PERIOD_MS >= POST_BLOCK_MS) {
+            float m[3] = { (float)(s.blk[0] / s.n_blk), (float)(s.blk[1] / s.n_blk),
+                           (float)(s.blk[2] / s.n_blk) };
+            float a_deg = angle_deg(s.pre, m);
+            if (a_deg > s.max_orient) s.max_orient = a_deg;
+            s.blk[0] = s.blk[1] = s.blk[2] = 0;
+            s.n_blk = 0;
         }
-        if (now_ms - s.impact_ms >= FALL_SETTLE_MS + p->still_ms) {
+        if (since >= p->post_ms - POST_END_MS) {
+            s.sum[0] += ax; s.sum[1] += ay; s.sum[2] += az;
+            s.n_end++;
+        }
+        if (since >= p->post_ms && s.n_end > 0) {
             double sd = s.n > 1 ? sqrt(s.m2 / (s.n - 1)) : 0.0;
-            float post[3] = { (float)(s.sum[0] / s.n), (float)(s.sum[1] / s.n), (float)(s.sum[2] / s.n) };
+            float post[3] = { (float)(s.sum[0] / s.n_end), (float)(s.sum[1] / s.n_end),
+                              (float)(s.sum[2] / s.n_end) };
             float orient = angle_deg(s.pre, post);
+            if (s.max_orient > orient) orient = s.max_orient;
             float arm = arm_angle_deg(post);
+            float back = back_angle_deg(post);
+            s_back_deg = back;
 
             int points = 0;
             if (s.peak_g >= p->hard_g)      points += 2;
@@ -269,9 +360,11 @@ bool fall_detect_add_sample(float ax, float ay, float az, int64_t now_ms, vm_fal
             if (!p->need_descent && s.descent >= p->descent_mps) points += 2;
 
             vm_fall_result_t r;
-            if (sd >= p->still_sd_g)                                r = VM_FALL_REJ_MOVED;
+            if (p->arm_check && arm >= 0 && arm < FALL_ARM_DOWN_DEG)  r = VM_FALL_REJ_ARM_DOWN;
+            else if (p->new_posture_deg > 0 && back >= 0 && back < p->new_posture_deg)
+                                                                    r = VM_FALL_REJ_SAME_POSTURE;
+            else if (sd >= p->active_sd_g)                          r = VM_FALL_REJ_MOVED;
             else if (s.mean < REST_MIN_G || s.mean > REST_MAX_G)    r = VM_FALL_REJ_NOT_RESTING;
-            else if (p->arm_check && arm >= 0 && arm < FALL_ARM_DOWN_DEG) r = VM_FALL_REJ_ARM_DOWN;
             else if (points < p->min_points)                        r = VM_FALL_REJ_EVIDENCE;
             else                                                    r = VM_FALL_OK;
 
@@ -296,9 +389,25 @@ bool fall_detect_add_sample(float ax, float ay, float az, int64_t now_ms, vm_fal
         s.v_drop += (1.0f - mag) * G_MPS2 * dt / 1000.0f;
         if (s.v_drop < 0) s.v_drop = 0;
     }
+    s.mag1s[s.desc_i] = mag;
     s.desc[s.desc_i] = s.v_drop;
     s.desc_i = (s.desc_i + 1) % DESC_N;
     if (s.desc_n < DESC_N) s.desc_n++;
+
+    // posture blocks, only between candidates (impacts don't enter the history)
+    if (s.st == ST_IDLE) {
+        s.hacc[0] += ax; s.hacc[1] += ay; s.hacc[2] += az;
+        if (++s.hacc_n * ACCEL_READ_PERIOD_MS >= HIST_BLOCK_MS) {
+            for (int j = 0; j < 3; j++) s.hist[s.hist_i][j] = (float)(s.hacc[j] / s.hacc_n);
+            s.hist_i = (s.hist_i + 1) % HIST_N;
+            if (s.hist_n < HIST_N) s.hist_n++;
+            s.hacc[0] = s.hacc[1] = s.hacc[2] = 0;
+            s.hacc_n = 0;
+        }
+    } else {
+        s.hacc[0] = s.hacc[1] = s.hacc[2] = 0;
+        s.hacc_n = 0;
+    }
 
     s.pre_mag[s.pre_i] = mag;
     s.pre_i = (s.pre_i + 1) % PRE_N;
