@@ -27,9 +27,29 @@
 #define DISPLAY_DOUBLE_BUFFER       0
 
 // ThingsBoard (MQTT)
+// MQTT over TLS (port 8883, server certificate checked with the ESP-IDF
+// certificate bundle) so the device token and the caregiver's settings don't
+// travel in clear text. 0 = plain MQTT on 1883 (old behaviour).
+#define THINGSBOARD_MQTT_TLS    1
+#if THINGSBOARD_MQTT_TLS
+#define THINGSBOARD_URI         "mqtts://mqtt.eu.thingsboard.cloud"   // host in ThingsBoard's MQTT docs
+#define THINGSBOARD_PORT        8883
+#else
 #define THINGSBOARD_URI         "mqtt://eu.thingsboard.cloud"
 #define THINGSBOARD_PORT        1883
-#define ACCESS_TOKEN            "rYqpdzYL5OiOXWl3NZoO"
+#endif
+
+// The device access token is NOT in the source code (the repository is
+// public): it goes in secrets.h, which git ignores. Copy secrets.example.h to
+// secrets.h and put the token there.
+#if defined(__has_include)
+  #if __has_include("secrets.h")
+    #include "secrets.h"
+  #endif
+#endif
+#ifndef ACCESS_TOKEN
+  #error "Falta ACCESS_TOKEN: copia secrets.example.h a secrets.h y pon el token del dispositivo de ThingsBoard."
+#endif
 #define TELEMETRY_TOPIC         "v1/devices/me/telemetry"
 #define TELEMETRY_PERIOD_MS     300000  // status + activity every 5 min (on battery)
 #define TELEMETRY_PERIOD_USB_MS 30000   // every 30 s while on the charger (battery is not an issue)

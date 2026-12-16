@@ -14,6 +14,7 @@
 #include "esp_err.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
+#include "esp_crt_bundle.h"
 #include "mqtt_client.h"        // espressif/mqtt
 #include "cJSON.h"              // espressif/cjson
 
@@ -291,6 +292,9 @@ static esp_err_t mqtt_start(void)
     esp_mqtt_client_config_t cfg = {
         .broker.address.uri = THINGSBOARD_URI,
         .broker.address.port = THINGSBOARD_PORT,
+#if THINGSBOARD_MQTT_TLS
+        .broker.verification.crt_bundle_attach = esp_crt_bundle_attach,   // checks the server's certificate
+#endif
         .credentials.username = ACCESS_TOKEN,
         .buffer.out_size = MQTT_OUT_BUFFER_SIZE,   // batches are bigger than the 1 KB default
         .buffer.size = MQTT_IN_BUFFER_SIZE,        // settings lists in one piece
