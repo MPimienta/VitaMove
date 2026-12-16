@@ -4,7 +4,7 @@
 *.cache/
 
 # Configuraciones generadas localmente
-*sdkconfig
+sdkconfig
 *sdkconfig.old
 
 # Archivos de entorno de Python / IDEs
