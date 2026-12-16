@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
+#include <time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -31,6 +32,17 @@ static const char *TAG = "VitaMove_OTA";
 // watch that is simply out of WiFi range does not roll back on its next reboot.
 #define OTA_CONFIRM_FALLBACK_MS     (30LL * 60LL * 1000LL)
 #define OTA_PENDING_RETRY_MS        60000   // retry period while awaiting confirmation
+
+// First check: wait a little after WiFi connects (the first DNS lookups right
+// after connecting often fail on this network: getaddrinfo() 202) and until
+// the clock is set (TLS checks the certificate dates). A failed check is
+// retried after 30 s, 1, 2, 4... min up to 30 min, instead of waiting the full
+// OTA_CHECK_PERIOD_MS (6 h).
+#define OTA_FIRST_CHECK_DELAY_MS    20000
+#define OTA_CLOCK_WAIT_MAX_MS       60000
+#define OTA_RETRY_MIN_MS            30000U
+#define OTA_RETRY_MAX_MS            (30U * 60U * 1000U)
+#define MIN_VALID_EPOCH_S           1704067200      // 2024-01-01: older = clock not set
 
 #define OTA_NVS_NAMESPACE           "ota"
 #define OTA_NVS_KEY_TARGET          "target"   // last version.txt value installed
@@ -130,7 +142,7 @@ static esp_err_t ota_check_and_update(void)
     char remote[32];
     esp_err_t err = ota_fetch_remote_version(remote, sizeof(remote));
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "OTA: no se pudo consultar la versión remota.");
+        ESP_LOGW(TAG, "OTA: no se pudo consultar la versión remota (%s).", esp_err_to_name(err));
         return err;
     }
 
@@ -177,9 +189,21 @@ static bool confirm_fallback_reached(void)
     return esp_timer_get_time() / 1000 >= OTA_CONFIRM_FALLBACK_MS;
 }
 
+// Before the first check: let DNS settle and wait (up to a minute) for the
+// clock, set by the RTC or SNTP
+static void wait_until_ready(void)
+{
+    vTaskDelay(pdMS_TO_TICKS(OTA_FIRST_CHECK_DELAY_MS));
+    for (int waited = 0; time(NULL) < MIN_VALID_EPOCH_S && waited < OTA_CLOCK_WAIT_MAX_MS; waited += 5000) {
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+}
+
 void task_ota(void *pvParameters)
 {
     (void)pvParameters;
+    bool first = true;
+    uint32_t retry_ms = OTA_RETRY_MIN_MS;
     while (1) {
         // While awaiting confirmation, wake up periodically to apply the fallback
         TickType_t wait = s_pending_verify ? pdMS_TO_TICKS(OTA_PENDING_RETRY_MS) : portMAX_DELAY;
@@ -191,12 +215,27 @@ void task_ota(void *pvParameters)
             }
             continue;
         }
+        if (first) {
+            wait_until_ready();
+            first = false;
+        }
 
         // First connection: check on start; afterwards every OTA_CHECK_PERIOD_MS
         esp_err_t err = ota_check_and_update();
         if (err != ESP_OK && s_pending_verify && confirm_fallback_reached()) {
             ota_mark_valid("servidor OTA inaccesible, pero estable 30 min");
         }
-        vTaskDelay(pdMS_TO_TICKS(s_pending_verify ? OTA_PENDING_RETRY_MS : OTA_CHECK_PERIOD_MS));
+
+        uint32_t next_ms;
+        if (err == ESP_OK) {
+            retry_ms = OTA_RETRY_MIN_MS;
+            next_ms = OTA_CHECK_PERIOD_MS;
+        } else {
+            next_ms = retry_ms;
+            retry_ms = (retry_ms * 2 > OTA_RETRY_MAX_MS) ? OTA_RETRY_MAX_MS : retry_ms * 2;
+            ESP_LOGI(TAG, "OTA: nuevo intento en %u s.", (unsigned)(next_ms / 1000));
+        }
+        if (s_pending_verify && next_ms > OTA_PENDING_RETRY_MS) next_ms = OTA_PENDING_RETRY_MS;
+        vTaskDelay(pdMS_TO_TICKS(next_ms));
     }
 }
