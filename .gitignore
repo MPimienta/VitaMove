@@ -13,3 +13,5 @@ sdkconfig
 *.swp
 *.pyc
 *__pycache__/
+
+*secrets.h
