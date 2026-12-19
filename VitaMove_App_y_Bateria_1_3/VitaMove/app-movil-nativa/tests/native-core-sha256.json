@@ -1,0 +1,13 @@
+{
+  "android/app/src/androidTest/java/com/getcapacitor/myapp/ExampleInstrumentedTest.java": "ff50b4c110a7434312f9af54171f9e8523b015836f707c9b387b76d4c38a97f8",
+  "android/app/src/main/java/es/upm/vitamove/LocationPolicy.java": "081b2f7506ea4d5cbeae77c4c01591d83931d85e431b01c9a82658357a6d2eec",
+  "android/app/src/main/java/es/upm/vitamove/MainActivity.java": "9a0d85d9c1687ff7724cd9bd1d371b38bd64fccd2582ff5dfa4a7d7995c5019c",
+  "android/app/src/main/java/es/upm/vitamove/TrackingPlugin.java": "18331f0c9384f31004b91aaec49e1cfdc45887cc2fd7f32d237a56f7b042f294",
+  "android/app/src/main/java/es/upm/vitamove/TrackingService.java": "d4a90bfeace8f7e0592eea916aadaf0773b52821dd798cc31ada950adc1d3c81",
+  "android/app/src/test/java/com/getcapacitor/myapp/ExampleUnitTest.java": "d4045ae8fac1f0807e6b24eb34e68409a9a235df9d1a3f896fb8c9a49424363d",
+  "ios/App/App/AppDelegate.swift": "7b4fd03ca510b6db5f8949801d4cf4b4dd0c265274c58a759559d948ce806bfa",
+  "ios/App/App/SceneDelegate.swift": "738b9b96bb71d34d80cd8c1183cf7f8f6f2e789c64e46fb5fe6777a35ae12dfd",
+  "ios/App/CapApp-SPM/Package.swift": "7289aef20f06aa32b9aca8e3d5a6b841e43732e3442efe4cacb82aa9ca6ae271",
+  "ios/App/CapApp-SPM/Sources/CapApp-SPM/CapApp-SPM.swift": "70bf9dafddc35e3877dfb133a996f5be7ccd1e132897a98fdbf4869ff605ece9",
+  "tests/LocationPolicyTest.java": "7a7fb80a1a9674c84f57c5a1482db2515ec815e13a2eda08d1001067d1cec4f3"
+}
