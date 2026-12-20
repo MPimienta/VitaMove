@@ -1,0 +1,13 @@
+node_modules/
+www/
+.DS_Store
+android/.gradle/
+android/local.properties
+android/**/build/
+android/app/src/main/assets/public/
+ios/App/App/public/
+ios/App/Pods/
+ios/**/xcuserdata/
+*.keystore
+*.jks
+.env*
