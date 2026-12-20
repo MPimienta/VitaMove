@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">VitaMove</string>
+    <string name="title_activity_main">VitaMove</string>
+    <string name="package_name">es.upm.vitamove</string>
+    <string name="custom_url_scheme">es.upm.vitamove</string>
+</resources>
